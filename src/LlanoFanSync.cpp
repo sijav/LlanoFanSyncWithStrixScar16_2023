@@ -767,15 +767,15 @@ struct Live {
     int target = -1, pad = -1, driver = -1;     // pad = the speed the pad itself reports; driver: 0 gpu, 1 cpu, 2 system
 } g_live;
 
-static bool g_paused = false, g_visible = false;
-static bool g_wheelHold = false;   // the wheel was turned while we were in control: leave the pad alone
-static bool g_takeBack = true;     // take control (again): at start, after a reconnect, on un-pause or "Take back control"
+static bool g_paused = false, g_visible = false;   // g_paused = sync off (the "Sync pad with the laptop fans" switch, unticked)
+static bool g_byWheel = false;     // sync was switched off because the pad's own wheel was turned
+static bool g_takeBack = true;     // take control (again): at start, after a reconnect, or when sync is switched back on
 static int g_lastSent = -1, g_tick = 0, g_lastErr = 0;
 static ULONGLONG g_lastSend = 0, g_lastPadTry = 0;
 static FILETIME g_iniT;
 static void SetPaused(bool on) {
     g_paused = on;
-    if (!on) { g_takeBack = true; g_wheelHold = false; }
+    if (!on) { g_takeBack = true; g_byWheel = false; }
     WriteInt(L"paused", on ? 1 : 0); g_iniT = IniTime();
 }
 
@@ -842,11 +842,10 @@ static void UpdateTray(bool force = false) {
         g_nid.hIcon = g_icon;
     }
     wchar_t tip[128];
-    if (state == 1) swprintf(tip, 128, L"Llano Fan Sync — paused");
+    if (state == 1) swprintf(tip, 128, L"Llano pad %d%% — sync off%s", g_live.pad, g_byWheel ? L" (set with its wheel)" : L"");
     else if (!g_live.fansOk) swprintf(tip, 128, L"Llano Fan Sync — cannot read laptop fans");
     else if (!g_live.padOk) swprintf(tip, 128, L"Llano Fan Sync — pad not connected");
-    else swprintf(tip, 128, L"Llano pad %d%%%s\nGPU %d · CPU %d · System %d rpm", g_live.pad, g_wheelHold ? L" (set with its wheel)" : L"",
-                  g_live.gpu, g_live.cpu, g_live.sys);
+    else swprintf(tip, 128, L"Llano pad %d%%\nGPU %d · CPU %d · System %d rpm", g_live.pad, g_live.gpu, g_live.cpu, g_live.sys);
     static ULONGLONG lastTip = 0;
     ULONGLONG now = GetTickCount64();
     if (!iconChanged && (wcscmp(tip, g_nid.szTip) == 0 || now - lastTip < 3000)) return;
@@ -880,16 +879,18 @@ static void SyncPad(int target) {
     if (g_lastErr == 2) Log(L"pad connected");
     g_lastErr = 0; g_live.padOk = true; g_live.padOff = st[2] == 1; g_live.pad = st[1];
     g_live.padWheel = (st[0] & 0x08) != 0;
-    if (g_live.padWheel && !g_takeBack && !g_wheelHold) { g_wheelHold = true; Log(L"pad wheel turned (%d%%): manual until control is taken back", st[1]); }
+    if (g_live.padWheel && !g_takeBack && !g_paused) {                        // the wheel was turned: it wins, sync switches off
+        SetPaused(true); g_byWheel = true;
+        Log(L"pad wheel turned (%d%%): sync switched off until it is switched back on", st[1]);
+    }
     if (g_paused || g_live.padOff) return;
-    if (g_wheelHold && !g_takeBack) return;                                   // the wheel wins
-    if (!g_live.padWheel && st[1] == target) { g_takeBack = false; g_wheelHold = false; return; }
+    if (!g_live.padWheel && st[1] == target) { g_takeBack = false; return; }
     if (!g_pad.SetSpeed(st, target)) { g_live.padOk = false; return; }
     g_live.pad = target; g_live.padWheel = false;
     if (g_s.logChanges || g_takeBack)
         Log(L"GPU %d rpm (%.0f%%)  CPU %d rpm (%.0f%%)  SYS %d rpm (%.0f%%)  ->  pad %d%%%s", g_live.gpu, g_live.gpuP,
             g_live.cpu, g_live.cpuP, g_live.sys, g_live.sysP, target, g_takeBack ? L"  (taking control)" : L"");
-    g_takeBack = false; g_wheelHold = false;
+    g_takeBack = false;
     g_lastSent = target; g_lastSend = now;
 }
 
@@ -1464,7 +1465,7 @@ static void DrawCard(Graphics& g, Fonts& F, int idx, RectF rc) {
 static void Button(Graphics& g, Win& w, Fonts& F, RectF r, const wchar_t* label, int id, bool primary);
 static void DrawStatus(Graphics& g, Fonts& F, Win& w) {
     auto& L = g_live;
-    int state = g_paused ? 1 : !L.fansOk ? 2 : !L.padOk ? 3 : L.padOff ? 4 : g_wheelHold ? 5 : 0;
+    int state = g_paused ? (g_byWheel ? 5 : 1) : !L.fansOk ? 2 : !L.padOk ? 3 : L.padOff ? 4 : 0;
     DWORD col = (state && state != 5) ? 0x6B7280 : LevelRgb(L.pad);
     GraphicsPath p; RoundPath(p, RectF(Sf(16), Sf(12), Sf(150), Sf(54)), Sf(10));
     SolidBrush b(Rgb(col)); g.FillPath(&b, &p);
@@ -1475,17 +1476,17 @@ static void DrawStatus(Graphics& g, Fonts& F, Win& w) {
     static const wchar_t* who[3] = { L"GPU fan", L"CPU fan", L"system fan" };
     const wchar_t* line1; wchar_t buf[160];
     switch (state) {
-    case 1: line1 = L"Paused — the pad keeps its current speed"; break;
+    case 1: line1 = L"Sync is off — the pad keeps its current speed"; break;
     case 2: line1 = L"Cannot read the laptop fans"; break;
     case 3: line1 = L"Llano pad not connected — waiting for it"; break;
     case 4: line1 = L"Pad is switched off (power button) — left alone"; break;
-    case 5: line1 = L"Manual — you set the pad with its wheel, so the curves leave it alone"; break;
+    case 5: line1 = L"Sync is off — you set the pad with its wheel"; break;
     default:
         if (L.driver < 0) line1 = L"All laptop fans are idle — pad off";
         else { swprintf(buf, 160, L"Following the %s", who[L.driver]); line1 = buf; }
     }
-    Txt(g, line1, F.b, P->ink, Sf(184), Sf(16), Sf((REAL)w.cw - (state == 5 ? 400 : 200)));
-    if (state == 5) Button(g, w, F, RectF(Sf((REAL)w.cw - 200), Sf(14), Sf(184), Sf(30)), L"Take back control", B_TAKEBACK, true);
+    Txt(g, line1, F.b, P->ink, Sf(184), Sf(16), Sf((REAL)w.cw - (state == 1 || state == 5 ? 400 : 200)));
+    if (state == 1 || state == 5) Button(g, w, F, RectF(Sf((REAL)w.cw - 200), Sf(14), Sf(184), Sf(30)), L"Turn sync back on", B_TAKEBACK, true);
     wchar_t l2[200];
     swprintf(l2, 200, L"Curve results:  GPU → %.0f%%    CPU → %.0f%%    System → %.0f%%      Highest wins.", L.gpuV, L.cpuV, L.sysV);
     Txt(g, L.fansOk ? l2 : L"", F.n, P->sub, Sf(184), Sf(40), Sf((REAL)w.cw - 200));
@@ -1600,7 +1601,7 @@ static int PaintMain(Graphics& g, Win& w, Fonts& F) {
     Txt(g, L"Update every", F.n, P->ink, x, y2 + Sf(2)); x += TextW(g, L"Update every", F.n) + Sf(6);
     int isel = -1; for (int i = 0; i < 6; i++) if (kIntervals[i] == g_s.intervalMs) isel = i;
     x += Seg(g, w, F, x, y2 - Sf(3), kIntervalName, 6, isel, G_INTERVAL) + Sf(24);
-    Toggle(g, w, F, x, y2, L"Pause syncing", g_paused, T_PAUSE);
+    Toggle(g, w, F, x, y2, L"Sync pad with the laptop fans", !g_paused, T_PAUSE);
     x = Sf(16);
     Txt(g, L"Theme", F.n, P->ink, x, y3 + Sf(5)); x += TextW(g, L"Theme", F.n) + Sf(6);
     x += Seg(g, w, F, x, y3, kThemeName, 3, g_s.theme, G_THEME) + Sf(24);
@@ -2074,8 +2075,7 @@ static const Hot* HotAt(const Win& w, int x, int y) {
 static void ShowMenu(POINT pt) {
     HMENU mn = CreatePopupMenu();
     AppendMenuW(mn, MF_STRING, MENU_OPEN, L"Open Llano Fan Sync");
-    AppendMenuW(mn, MF_STRING | (g_paused ? MF_CHECKED : 0), MENU_PAUSE, L"Pause syncing");
-    if (g_wheelHold && !g_paused) AppendMenuW(mn, MF_STRING, MENU_TAKEBACK, L"Take back control from the pad's wheel");
+    AppendMenuW(mn, MF_STRING | (g_paused ? 0 : MF_CHECKED), MENU_PAUSE, L"Sync pad with the laptop fans");
     AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mn, MF_STRING | (g_s.ovOn ? MF_CHECKED : 0), MENU_OVERLAY, L"Show overlay");
     AppendMenuW(mn, MF_STRING | (g_s.ovLocked ? MF_CHECKED : 0) | (g_s.ovOn ? 0 : MF_GRAYED), MENU_OVLOCK, L"Lock overlay in place (click-through)");

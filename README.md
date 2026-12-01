@@ -13,8 +13,9 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
 
 - **Pad follows the laptop fans.** One curve per laptop fan (GPU, CPU, system): laptop fan % → pad %.
   The highest of the three wins. Click to add a point, drag to move, right-click to remove; changes apply instantly.
-- **Respects the pad's wheel.** Turn the speed wheel on the pad and the app leaves the pad alone and shows
-  "Manual (wheel)", until you press *Take back control*, un-pause, or restart.
+- **Respects the pad's wheel.** Turn the speed wheel on the pad and the **Sync pad with the laptop fans** switch
+  turns itself off, so the pad stays where you put it. Tick the switch again (or press *Turn sync back on*) to hand
+  the pad back to the curves. The switch's state is remembered across restarts.
 - **Live monitor:** fan rpm and %, CPU / GPU / system temperatures, CPU P-core and E-core clocks and usage,
   GPU clock, usage and power, CPU package / cores / iGPU power, memory used and committed, per-disk temperature,
   active time and read / write MB/s, FPS of the game in front, and the pad's speed, rpm and estimated noise.
@@ -147,3 +148,7 @@ session). It follows the app in front; if that app isn't drawing frames, the bus
 - The pad doesn't report rpm, only its speed %, so rpm and noise are derived from %.
 - Not affiliated with, or endorsed by, ASUS or llano. It talks to your hardware the same way their own software does,
   but use it at your own risk.
+
+## License
+
+[MIT](LICENSE)
