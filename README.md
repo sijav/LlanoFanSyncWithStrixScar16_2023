@@ -29,10 +29,24 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
 - **Light / dark / follow Windows** theme. Every window resizes and scrolls when smaller than its content.
 - **Starts with Windows** (optional) straight into the tray, through a shortcut in your Startup folder, so it shows up in
   Task Manager › Startup apps right away with its own icon, name and publisher (and can be disabled there).
-- **Startup apps window:** a read-only list of everything Windows starts at sign-in or boot: the Run / RunOnce keys
-  (per-user, machine 64- and 32-bit, policies), both Startup folders, Store apps' startup tasks, scheduled tasks that run
-  at logon or boot, automatic services and Winlogon. Status is exactly what Task Manager shows (it reads the same
-  `Explorer\StartupApproved` data), and each entry says whether Task Manager lists it at all.
+- **Startup apps window:** everything Windows starts at sign-in or boot: the Run / RunOnce keys (per-user, machine
+  64- and 32-bit, policies), both Startup folders, Store apps' startup tasks, scheduled tasks that run at logon or boot,
+  automatic services and Winlogon. Status is exactly what Task Manager shows (the same `Explorer\StartupApproved`
+  data), and each entry says whether Task Manager lists it at all.
+  Every entry (except Winlogon) has an on / off switch, and **switching something off saves how it was first**, so
+  switching it back restores exactly that:
+
+  | Entry | Off does | Back on restores |
+  |-------|----------|------------------|
+  | Run key / Startup folder | the `StartupApproved` flag Task Manager uses | the original flag (or none) |
+  | RunOnce / policy Run keys (no flag exists) | removes the registry value, kept in the backup | the exact value |
+  | Store app startup task | state "disabled by you" | the original state |
+  | Scheduled task | disables it | enabled |
+  | Service | start type Manual | Automatic or Automatic (delayed), as it was |
+
+  Backups live in `LlanoFanSync.ini` (`[startup_backup]`). Changes that need admin rights ask for approval (UAC) at the
+  moment you make them: an elevated copy of the exe applies that one change and exits (`LlanoFanSync.exe /startup-set …`);
+  the app itself never runs elevated.
 - **Close to zero cost:** about 0.005 % of the CPU and ~3 MB of RAM in the tray (measured on an i9-13980HX).
 
 ![History window](docs/history-window.png)
@@ -90,7 +104,9 @@ powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1
 
 ## Install and run
 
-1. Copy `LlanoFanSync.exe` to a folder of your choice, for example `%LOCALAPPDATA%\LlanoFanSync`.
+1. Copy `LlanoFanSync.exe` to a folder of your choice, for example `D:\Apps\LlanoFanSync`.
+   Start it yourself (Explorer, a shortcut): if it's started from inside a packaged (MSIX) app's process, Windows
+   redirects its AppData / Startup-folder writes into that app's private container.
 2. Run it. The window opens and a tray icon showing the pad's speed appears.
 3. Tick **Start with Windows** to start it at login, minimised to the tray (`/background`). This puts a
    "Llano Fan Sync" shortcut in your Startup folder, so it appears in Task Manager › Startup apps immediately.

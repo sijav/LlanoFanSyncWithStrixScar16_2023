@@ -434,7 +434,8 @@ static void SetStartup(bool on) {
 }
 static void MigrateStartup() {      // older versions used the Run key or a "LlanoFanSync.lnk": move to the Startup shortcut
     std::wstring old = StartupDir() + L"\\LlanoFanSync.lnk";
-    bool had = RunValueExists() || Exists(old);
+    bool had = RunValueExists() || Exists(old) || GetPrivateProfileIntW(L"sync", L"ensure_startup", 0, g_ini);
+    WritePrivateProfileStringW(L"sync", L"ensure_startup", nullptr, g_ini);       // one-time request (e.g. after moving the app)
     if (Exists(old)) DeleteFileW(old.c_str());
     if (had) SetStartup(true);
     else if (Exists(StartupDir() + L"\\" + kLnkName)) MakeShortcut(StartupDir() + L"\\" + kLnkName, L"/background");   // keep it pointing at this exe
@@ -1022,19 +1023,174 @@ static void Tick() {
     UpdateTray();
 }
 
-// ======================================================================= startup apps (read-only scan of everything Windows starts)
+// ======================================================================= startup apps (scan, switch on / off, back up, restore)
 // Enabled / disabled is decided exactly like Task Manager: a Run / Startup-folder entry is on unless its
 // Explorer\StartupApproved value starts with an odd byte (02 / 06 = on, 03 / 07 = off).
+// Switching something off first saves how it was (the "backup", kept in the ini) so switching it on again restores
+// exactly that: the StartupApproved bytes, a service's start type (Automatic / Automatic (delayed) / Manual), a
+// scheduled task's state, a Store app task's state, or the registry value itself for keys Windows can't flag
+// (RunOnce, policy Run keys), which are removed and recreated.
+// Changes that need admin rights run in an elevated copy of this exe (UAC prompt): LlanoFanSync.exe /startup-set <op>.
 enum StartGroup { SG_REG, SG_FOLDER, SG_STORE, SG_TASK, SG_SERVICE, SG_SYSTEM, SG_COUNT };
 struct StartItem {
     std::wstring name, command, file, source, publisher, status;
     int group = 0, state = 1;            // state: 1 on, 0 off, -1 not applicable
     bool taskMgr = false, microsoft = false;
     HICON icon = nullptr; bool iconTried = false;
+    // how it is switched
+    wchar_t tk = 0;                      // 'a' StartupApproved, 'r' registry value (removed when off), 's' service, 't' task, 'p' Store task
+    bool admin = false;
+    std::wstring id;                     // backup key
+    std::wstring apRoot, apSub, apName, apBytes;                       // 'a' (apBytes = current value in hex, "" = none)
+    std::wstring rgRoot, rgView, rgPath, rgName, rgData; DWORD rgType = REG_SZ;   // 'r'
+    std::wstring svcName; DWORD svcStart = 2; bool svcDelayed = false; // 's'
+    std::wstring taskPath;                                             // 't'
+    std::wstring storeKey; DWORD storeState = 2;                       // 'p'
+    std::wstring wasLabel;               // from the backup: how it was before it was changed here
 };
 static std::vector<StartItem> g_start;
 static ULONGLONG g_startScanned = 0;
 
+static std::wstring Hex(const std::wstring& s) { std::wstring r; wchar_t b[8]; for (wchar_t c : s) { swprintf(b, 8, L"%04X", (unsigned)c); r += b; } return r; }
+static std::wstring Unhex(const std::wstring& h) {
+    std::wstring r; for (size_t i = 0; i + 4 <= h.size(); i += 4) r += (wchar_t)wcstoul(h.substr(i, 4).c_str(), nullptr, 16); return r;
+}
+static std::wstring BytesHex(const BYTE* b, DWORD n) { std::wstring r; wchar_t t[4]; for (DWORD i = 0; i < n; i++) { swprintf(t, 4, L"%02X", b[i]); r += t; } return r; }
+static std::vector<BYTE> HexBytes(const std::wstring& h) { std::vector<BYTE> r; for (size_t i = 0; i + 2 <= h.size(); i += 2) r.push_back((BYTE)wcstoul(h.substr(i, 2).c_str(), nullptr, 16)); return r; }
+static std::vector<std::wstring> Split(const std::wstring& s, wchar_t sep) {
+    std::vector<std::wstring> r; size_t a = 0;
+    for (;;) { size_t e = s.find(sep, a); r.push_back(s.substr(a, e == std::wstring::npos ? std::wstring::npos : e - a)); if (e == std::wstring::npos) break; a = e + 1; }
+    return r;
+}
+static std::wstring Join(std::initializer_list<std::wstring> f) { std::wstring r; for (auto& x : f) { if (!r.empty()) r += L'\x1f'; r += x; } return r; }
+static HKEY RootOf(const std::wstring& r) { return r == L"HKLM" ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER; }
+static const wchar_t* kApprovedBase = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\";
+static const wchar_t* kStoreBase = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData\\";
+
+// ---- one change; the same code runs in the app or in the elevated helper. Returns a Win32 error code.
+static DWORD ApplyStartupOp(const std::wstring& op) {
+    auto f = Split(op, L'\x1f');
+    if (f.empty()) return ERROR_INVALID_PARAMETER;
+    const std::wstring& t = f[0];
+    if (t == L"ap" || t == L"apdel") {                                  // ap root sub name hexbytes  |  apdel root sub name
+        if (f.size() < 4) return ERROR_INVALID_PARAMETER;
+        HKEY k; DWORD r = RegCreateKeyExW(RootOf(f[1]), (std::wstring(kApprovedBase) + f[2]).c_str(), 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr);
+        if (r) return r;
+        if (t == L"apdel") { r = RegDeleteValueW(k, f[3].c_str()); if (r == ERROR_FILE_NOT_FOUND) r = 0; }
+        else { auto b = HexBytes(f.size() > 4 ? f[4] : L""); r = RegSetValueExW(k, f[3].c_str(), 0, REG_BINARY, b.data(), (DWORD)b.size()); }
+        RegCloseKey(k); return r;
+    }
+    if (t == L"regset" || t == L"regdel") {                             // regset root view path name type hexdata  |  regdel root view path name
+        if (f.size() < 5) return ERROR_INVALID_PARAMETER;
+        REGSAM view = f[2] == L"32" ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+        HKEY k; DWORD r = RegCreateKeyExW(RootOf(f[1]), f[3].c_str(), 0, nullptr, 0, KEY_SET_VALUE | view, nullptr, &k, nullptr);
+        if (r) return r;
+        if (t == L"regdel") { r = RegDeleteValueW(k, f[4].c_str()); if (r == ERROR_FILE_NOT_FOUND) r = 0; }
+        else { if (f.size() < 7) { RegCloseKey(k); return ERROR_INVALID_PARAMETER; } auto b = HexBytes(f[6]);
+               r = RegSetValueExW(k, f[4].c_str(), 0, wcstoul(f[5].c_str(), nullptr, 10), b.data(), (DWORD)b.size()); }
+        RegCloseKey(k); return r;
+    }
+    if (t == L"svc") {                                                  // svc name starttype delayed
+        if (f.size() < 4) return ERROR_INVALID_PARAMETER;
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!scm) return GetLastError();
+        SC_HANDLE h = OpenServiceW(scm, f[1].c_str(), SERVICE_CHANGE_CONFIG);
+        DWORD r = 0;
+        if (!h) r = GetLastError();
+        else {
+            DWORD st = wcstoul(f[2].c_str(), nullptr, 10);
+            if (!ChangeServiceConfigW(h, SERVICE_NO_CHANGE, st, SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) r = GetLastError();
+            else if (st == SERVICE_AUTO_START) {
+                SERVICE_DELAYED_AUTO_START_INFO di = { f[3] == L"1" };
+                if (!ChangeServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &di)) r = GetLastError();
+            }
+            CloseServiceHandle(h);
+        }
+        CloseServiceHandle(scm); return r;
+    }
+    if (t == L"task") {                                                 // task path 0|1
+        if (f.size() < 3) return ERROR_INVALID_PARAMETER;
+        size_t sl = f[1].rfind(L'\\');
+        std::wstring folder = sl == 0 || sl == std::wstring::npos ? L"\\" : f[1].substr(0, sl), name = f[1].substr(sl + 1);
+        ITaskService* svc = nullptr; HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&svc));
+        if (FAILED(hr)) return HRESULT_CODE(hr);
+        VARIANT e; VariantInit(&e);
+        hr = svc->Connect(e, e, e, e);
+        ITaskFolder* fo = nullptr; IRegisteredTask* rt = nullptr;
+        BSTR bf = SysAllocString(folder.c_str()), bn = SysAllocString(name.c_str());
+        if (SUCCEEDED(hr)) hr = svc->GetFolder(bf, &fo);
+        if (SUCCEEDED(hr)) hr = fo->GetTask(bn, &rt);
+        if (SUCCEEDED(hr)) hr = rt->put_Enabled(f[2] == L"1" ? VARIANT_TRUE : VARIANT_FALSE);
+        if (rt) rt->Release(); if (fo) fo->Release(); svc->Release(); SysFreeString(bf); SysFreeString(bn);
+        if (hr == E_ACCESSDENIED) return ERROR_ACCESS_DENIED;
+        return FAILED(hr) ? (HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : ERROR_GEN_FAILURE) : 0;
+    }
+    if (t == L"store") {                                                // store pkg\task state
+        if (f.size() < 3) return ERROR_INVALID_PARAMETER;
+        DWORD v = wcstoul(f[2].c_str(), nullptr, 10);
+        return RegSetKeyValueW(HKEY_CURRENT_USER, (std::wstring(kStoreBase) + f[1]).c_str(), L"State", REG_DWORD, &v, sizeof v);
+    }
+    return ERROR_INVALID_PARAMETER;
+}
+// ---- backups: [startup_backup] in the ini, key = Hex(id), value = Hex(label) "." Hex(restore op)
+static bool ReadBackup(const std::wstring& id, std::wstring& label, std::wstring& op) {
+    wchar_t b[8192] = {};
+    if (!GetPrivateProfileStringW(L"startup_backup", Hex(id).c_str(), L"", b, 8192, g_ini) || !*b) return false;
+    std::wstring v = b; size_t d = v.find(L'.');
+    if (d == std::wstring::npos) return false;
+    label = Unhex(v.substr(0, d)); op = Unhex(v.substr(d + 1));
+    return true;
+}
+static void WriteBackup(const std::wstring& id, const std::wstring& label, const std::wstring& op) {
+    WritePrivateProfileStringW(L"startup_backup", Hex(id).c_str(), (Hex(label) + L"." + Hex(op)).c_str(), g_ini);
+}
+static void DeleteBackup(const std::wstring& id) { WritePrivateProfileStringW(L"startup_backup", Hex(id).c_str(), nullptr, g_ini); }
+static std::vector<std::pair<std::wstring, std::wstring>> AllBackups() {     // id, value
+    std::vector<std::pair<std::wstring, std::wstring>> r;
+    std::vector<wchar_t> b(65536);
+    DWORD n = GetPrivateProfileSectionW(L"startup_backup", b.data(), (DWORD)b.size(), g_ini);
+    for (const wchar_t* p = b.data(); p < b.data() + n && *p; p += wcslen(p) + 1) {
+        std::wstring line = p; size_t eq = line.find(L'=');
+        if (eq != std::wstring::npos) r.push_back({ Unhex(line.substr(0, eq)), line.substr(eq + 1) });
+    }
+    return r;
+}
+// ---- the ops for an item
+static std::wstring OffBytes() {        // 03 + the time it was switched off (what Task Manager writes)
+    BYTE b[12] = { 3 }; FILETIME ft; GetSystemTimeAsFileTime(&ft); memcpy(b + 4, &ft, 8); return BytesHex(b, 12);
+}
+static std::wstring DisableOp(const StartItem& it) {
+    switch (it.tk) {
+    case 'a': return Join({ L"ap", it.apRoot, it.apSub, it.apName, OffBytes() });
+    case 'r': return Join({ L"regdel", it.rgRoot, it.rgView, it.rgPath, it.rgName });
+    case 's': return Join({ L"svc", it.svcName, L"3", L"0" });
+    case 't': return Join({ L"task", it.taskPath, L"0" });
+    case 'p': return Join({ L"store", it.storeKey, L"1" });
+    }
+    return L"";
+}
+static std::wstring EnableOp(const StartItem& it) {      // when there is no backup to restore
+    switch (it.tk) {
+    case 'a': { BYTE b[12] = { 2 }; return Join({ L"ap", it.apRoot, it.apSub, it.apName, BytesHex(b, 12) }); }
+    case 's': return Join({ L"svc", it.svcName, L"2", L"0" });
+    case 't': return Join({ L"task", it.taskPath, L"1" });
+    case 'p': return Join({ L"store", it.storeKey, L"2" });
+    }
+    return L"";
+}
+static std::wstring RestoreOp(const StartItem& it) {     // puts back exactly what is there now
+    wchar_t n[16];
+    switch (it.tk) {
+    case 'a': return it.apBytes.empty() ? Join({ L"apdel", it.apRoot, it.apSub, it.apName }) : Join({ L"ap", it.apRoot, it.apSub, it.apName, it.apBytes });
+    case 'r': swprintf(n, 16, L"%lu", it.rgType); return Join({ L"regset", it.rgRoot, it.rgView, it.rgPath, it.rgName, n, it.rgData });
+    case 's': swprintf(n, 16, L"%lu", it.svcStart); return Join({ L"svc", it.svcName, n, it.svcDelayed ? L"1" : L"0" });
+    case 't': return Join({ L"task", it.taskPath, it.state == 1 ? L"1" : L"0" });
+    case 'p': swprintf(n, 16, L"%lu", it.storeState); return Join({ L"store", it.storeKey, n });
+    }
+    return L"";
+}
+
+// ---- scan
 static std::wstring ExpandEnv(const std::wstring& s) {
     wchar_t b[2048]; DWORD n = ExpandEnvironmentStringsW(s.c_str(), b, 2048);
     return n && n <= 2048 ? std::wstring(b) : s;
@@ -1080,11 +1236,11 @@ static std::wstring Publisher(const std::wstring& file) {
     cache.push_back({ file, r });
     return r;
 }
-static int ApprovedState(HKEY root, const wchar_t* sub, const std::wstring& name) {
-    BYTE b[16] = {}; DWORD sz = sizeof b;
-    if (RegGetValueW(root, (std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\") + sub).c_str(),
-                     name.c_str(), RRF_RT_REG_BINARY, nullptr, b, &sz) != ERROR_SUCCESS || sz == 0) return 1;   // no entry = on
-    return (b[0] & 1) ? 0 : 1;
+static std::wstring ApprovedBytes(const std::wstring& root, const std::wstring& sub, const std::wstring& name) {
+    BYTE b[64] = {}; DWORD sz = sizeof b;
+    if (RegGetValueW(RootOf(root), (std::wstring(kApprovedBase) + sub).c_str(), name.c_str(), RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+                     nullptr, b, &sz) != ERROR_SUCCESS) return L"";
+    return BytesHex(b, sz);
 }
 static void AddStart(StartItem it) {
     if (it.file.empty()) it.file = ExeFromCommand(it.command);
@@ -1092,20 +1248,32 @@ static void AddStart(StartItem it) {
     std::wstring pl = it.publisher, fl = it.file; for (auto& c : pl) c = towlower(c); for (auto& c : fl) c = towlower(c);
     wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH); std::wstring wl = win; for (auto& c : wl) c = towlower(c);
     it.microsoft = it.microsoft || pl.find(L"microsoft") != std::wstring::npos || (!fl.empty() && fl.rfind(wl, 0) == 0);
+    std::wstring op; if (!it.id.empty()) ReadBackup(it.id, it.wasLabel, op);
     g_start.push_back(std::move(it));
 }
-static void ScanRunKey(HKEY root, const wchar_t* path, REGSAM view, const wchar_t* label, const wchar_t* approved, bool tm, bool once) {
+// approvedSub: the StartupApproved subkey Windows honours for this key (nullptr = none, so "off" removes the value)
+static void ScanRunKey(const wchar_t* rootName, const wchar_t* path, const wchar_t* view, const wchar_t* label, const wchar_t* approvedSub, bool tm, bool once) {
     HKEY k;
-    if (RegOpenKeyExW(root, path, 0, KEY_READ | view, &k) != ERROR_SUCCESS) return;
+    if (RegOpenKeyExW(RootOf(rootName), path, 0, KEY_READ | (wcscmp(view, L"32") ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), &k) != ERROR_SUCCESS) return;
     for (DWORD i = 0;; i++) {
         wchar_t name[512]; DWORD nl = 512, type = 0, dl = 0;
         if (RegEnumValueW(k, i, name, &nl, nullptr, &type, nullptr, &dl) != ERROR_SUCCESS) break;
         if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
-        std::vector<wchar_t> d(dl / 2 + 2); DWORD dl2 = dl; nl = 512;
-        if (RegEnumValueW(k, i, name, &nl, nullptr, &type, (BYTE*)d.data(), &dl2) != ERROR_SUCCESS) continue;
-        StartItem it; it.name = name; it.command = d.data(); it.group = SG_REG; it.source = label; it.taskMgr = tm;
-        if (once) { it.state = -1; it.status = L"Runs once"; }
-        else { it.state = approved ? ApprovedState(root, approved, it.name) : 1; it.status = it.state ? L"Enabled" : L"Disabled"; }
+        std::vector<BYTE> d(dl + 4); DWORD dl2 = dl; nl = 512;
+        if (RegEnumValueW(k, i, name, &nl, nullptr, &type, d.data(), &dl2) != ERROR_SUCCESS) continue;
+        StartItem it; it.name = name; it.command = (const wchar_t*)d.data(); it.group = SG_REG; it.source = label; it.taskMgr = tm;
+        it.admin = !wcscmp(rootName, L"HKLM");
+        if (approvedSub) {
+            it.tk = 'a'; it.apRoot = rootName; it.apSub = approvedSub; it.apName = name;
+            it.apBytes = ApprovedBytes(it.apRoot, it.apSub, it.apName);
+            it.id = L"a|" + it.apRoot + L"|" + it.apSub + L"|" + it.apName;
+            std::vector<BYTE> ab = HexBytes(it.apBytes);
+            it.state = (!ab.empty() && (ab[0] & 1)) ? 0 : 1; it.status = it.state ? L"Enabled" : L"Disabled";
+        } else {
+            it.tk = 'r'; it.rgRoot = rootName; it.rgView = view; it.rgPath = path; it.rgName = name; it.rgType = type; it.rgData = BytesHex(d.data(), dl2);
+            it.id = L"r|" + it.rgRoot + L"|" + it.rgView + L"|" + it.rgPath + L"|" + it.rgName;
+            it.state = 1; it.status = once ? L"Runs once" : L"Enabled";
+        }
         AddStart(std::move(it));
     }
     RegCloseKey(k);
@@ -1126,7 +1294,7 @@ static std::wstring ResolveLnk(const std::wstring& lnk, std::wstring& args) {
     }
     return r;
 }
-static void ScanStartupFolder(REFKNOWNFOLDERID id, HKEY approvedRoot, const wchar_t* label) {
+static void ScanStartupFolder(REFKNOWNFOLDERID id, const wchar_t* rootName, const wchar_t* label) {
     PWSTR dir = nullptr;
     if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &dir))) return;
     std::wstring d = dir; CoTaskMemFree(dir);
@@ -1141,14 +1309,18 @@ static void ScanStartupFolder(REFKNOWNFOLDERID id, HKEY approvedRoot, const wcha
         size_t dot = it.name.rfind(L'.'); if (dot != std::wstring::npos && !_wcsicmp(it.name.c_str() + dot, L".lnk")) it.name.erase(dot);
         std::wstring target = _wcsicmp(fd.cFileName + wcslen(fd.cFileName) - 4, L".lnk") == 0 ? ResolveLnk(full, args) : full;
         it.file = target; it.command = target.empty() ? full : (L"\"" + target + L"\"" + (args.empty() ? L"" : L" " + args));
-        it.state = ApprovedState(approvedRoot, L"StartupFolder", fd.cFileName); it.status = it.state ? L"Enabled" : L"Disabled";
+        it.tk = 'a'; it.apRoot = rootName; it.apSub = L"StartupFolder"; it.apName = fd.cFileName; it.admin = !wcscmp(rootName, L"HKLM");
+        it.apBytes = ApprovedBytes(it.apRoot, it.apSub, it.apName);
+        it.id = L"a|" + it.apRoot + L"|StartupFolder|" + it.apName;
+        std::vector<BYTE> ab = HexBytes(it.apBytes);
+        it.state = (!ab.empty() && (ab[0] & 1)) ? 0 : 1; it.status = it.state ? L"Enabled" : L"Disabled";
         AddStart(std::move(it));
     } while (FindNextFileW(f, &fd));
     FindClose(f);
 }
 static void ScanStoreApps() {      // packaged (Store / MSIX) apps' startup tasks: what Task Manager lists for them
-    const wchar_t* base = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData";
-    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    HKEY k; std::wstring base = kStoreBase; base.pop_back();
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, base.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return;
     for (DWORD i = 0;; i++) {
         wchar_t pkg[256]; DWORD pl = 256;
         if (RegEnumKeyExW(k, i, pkg, &pl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
@@ -1167,6 +1339,8 @@ static void ScanStoreApps() {      // packaged (Store / MSIX) apps' startup task
             it.microsoft = app.rfind(L"Microsoft", 0) == 0 || app.rfind(L"MicrosoftWindows", 0) == 0;
             static const wchar_t* names[] = { L"Disabled", L"Disabled by you", L"Enabled", L"Disabled by policy", L"Enabled by policy" };
             it.state = (st == 2 || st == 4) ? 1 : 0; it.status = st < 5 ? names[st] : L"Unknown";
+            if (st < 3) { it.tk = 'p'; it.storeKey = std::wstring(pkg) + L"\\" + task; it.storeState = st; it.id = L"p|" + it.storeKey; }
+            std::wstring op; if (!it.id.empty()) ReadBackup(it.id, it.wasLabel, op);
             g_start.push_back(std::move(it));
         }
         RegCloseKey(pk);
@@ -1201,6 +1375,7 @@ static void ScanTaskFolder(ITaskFolder* folder) {
                     StartItem it; it.group = SG_TASK; it.source = L"Scheduled task (" + when + L")";
                     BSTR path = nullptr; if (SUCCEEDED(t->get_Path(&path)) && path) { it.name = path; SysFreeString(path); }
                     VARIANT_BOOL en = VARIANT_TRUE; t->get_Enabled(&en); it.state = en ? 1 : 0; it.status = en ? L"Enabled" : L"Disabled";
+                    it.tk = 't'; it.taskPath = it.name; it.id = L"t|" + it.taskPath;
                     IActionCollection* acts = nullptr;
                     if (SUCCEEDED(def->get_Actions(&acts))) {
                         LONG ac = 0; acts->get_Count(&ac);
@@ -1249,7 +1424,11 @@ static void ScanTasks() {
     }
     svc->Release();
 }
-static void ScanServices() {
+static std::wstring StartTypeName(DWORD st, bool delayed) {
+    return st == SERVICE_AUTO_START ? (delayed ? L"Automatic (delayed)" : L"Automatic") : st == SERVICE_DEMAND_START ? L"Manual" :
+           st == SERVICE_DISABLED ? L"Disabled" : L"Boot / system";
+}
+static void ScanServices() {      // automatic services, plus any this app switched off (they keep their backup)
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return;
     DWORD need = 0, count = 0, resume = 0;
@@ -1262,20 +1441,44 @@ static void ScanServices() {
             if (!h) continue;
             DWORD n2 = 0; QueryServiceConfigW(h, nullptr, 0, &n2);
             std::vector<BYTE> cb(n2 + 16); auto* cfg = (QUERY_SERVICE_CONFIGW*)cb.data();
-            if (QueryServiceConfigW(h, cfg, (DWORD)cb.size(), &n2) && cfg->dwStartType == SERVICE_AUTO_START) {
-                bool delayed = false;
-                SERVICE_DELAYED_AUTO_START_INFO di = {}; DWORD n3 = 0;
-                if (QueryServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE*)&di, sizeof di, &n3)) delayed = di.fDelayedAutostart != 0;
-                StartItem it; it.group = SG_SERVICE; it.name = s[i].lpDisplayName; it.command = cfg->lpBinaryPathName ? cfg->lpBinaryPathName : L"";
-                it.source = std::wstring(L"Service \"") + s[i].lpServiceName + L"\"";
-                bool running = s[i].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
-                it.state = 1; it.status = std::wstring(delayed ? L"Automatic (delayed)" : L"Automatic") + (running ? L" · running" : L" · stopped");
-                AddStart(std::move(it));
+            if (QueryServiceConfigW(h, cfg, (DWORD)cb.size(), &n2)) {
+                std::wstring id = std::wstring(L"s|") + s[i].lpServiceName, lab, op;
+                bool backedUp = ReadBackup(id, lab, op);
+                if (cfg->dwStartType == SERVICE_AUTO_START || backedUp) {
+                    bool delayed = false;
+                    SERVICE_DELAYED_AUTO_START_INFO di = {}; DWORD n3 = 0;
+                    if (QueryServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE*)&di, sizeof di, &n3)) delayed = di.fDelayedAutostart != 0;
+                    StartItem it; it.group = SG_SERVICE; it.name = s[i].lpDisplayName; it.command = cfg->lpBinaryPathName ? cfg->lpBinaryPathName : L"";
+                    it.source = std::wstring(L"Service \"") + s[i].lpServiceName + L"\"";
+                    bool running = s[i].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
+                    it.state = cfg->dwStartType == SERVICE_AUTO_START ? 1 : 0;
+                    it.status = StartTypeName(cfg->dwStartType, delayed) + (running ? L" · running" : L" · stopped");
+                    it.tk = 's'; it.admin = true; it.svcName = s[i].lpServiceName; it.svcStart = cfg->dwStartType; it.svcDelayed = delayed; it.id = id;
+                    AddStart(std::move(it));
+                }
             }
             CloseServiceHandle(h);
         }
     }
     CloseServiceHandle(scm);
+}
+static void ScanRemoved() {       // registry values this app removed: listed (off) from their backup so they can come back
+    for (auto& b : AllBackups()) {
+        if (b.first.rfind(L"r|", 0) != 0) continue;
+        std::wstring lab, op;
+        if (!ReadBackup(b.first, lab, op)) continue;
+        auto f = Split(op, L'\x1f');
+        if (f.size() < 7 || f[0] != L"regset") continue;
+        bool present = false;
+        for (auto& it : g_start) if (it.id == b.first) present = true;
+        if (present) continue;            // something put it back by itself
+        std::vector<BYTE> d = HexBytes(f[6]); d.push_back(0); d.push_back(0);
+        StartItem it; it.group = SG_REG; it.name = f[4]; it.command = (const wchar_t*)d.data();
+        it.source = f[1] + L"\\…\\" + f[3].substr(f[3].rfind(L'\\') + 1) + (f[2] == L"32" ? L" (32-bit)" : L"");
+        it.tk = 'r'; it.rgRoot = f[1]; it.rgView = f[2]; it.rgPath = f[3]; it.rgName = f[4]; it.rgType = wcstoul(f[5].c_str(), nullptr, 10); it.rgData = f[6];
+        it.admin = f[1] == L"HKLM"; it.id = b.first; it.state = 0; it.status = L"Removed here";
+        AddStart(std::move(it));
+    }
 }
 static void ScanWinlogon() {
     const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
@@ -1283,7 +1486,7 @@ static void ScanWinlogon() {
         wchar_t b[1024]; DWORD sz = sizeof b;
         if (RegGetValueW(HKEY_LOCAL_MACHINE, key, v, RRF_RT_REG_SZ, nullptr, b, &sz) != ERROR_SUCCESS) continue;
         StartItem it; it.group = SG_SYSTEM; it.name = std::wstring(L"Winlogon ") + v; it.command = b;
-        it.source = L"HKLM\\…\\Winlogon"; it.status = L"Always"; it.state = 1;
+        it.source = L"HKLM\\…\\Winlogon"; it.status = L"Always (can't be switched off)"; it.state = 1;
         AddStart(std::move(it));
     }
 }
@@ -1293,16 +1496,17 @@ static void ScanStartup() {
     const wchar_t* run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const wchar_t* runOnce = L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
     const wchar_t* pol = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run";
-    ScanRunKey(HKEY_CURRENT_USER, run, 0, L"HKCU\\…\\Run", L"Run", true, false);
-    ScanRunKey(HKEY_LOCAL_MACHINE, run, KEY_WOW64_64KEY, L"HKLM\\…\\Run", L"Run", true, false);
-    ScanRunKey(HKEY_LOCAL_MACHINE, run, KEY_WOW64_32KEY, L"HKLM\\…\\Run (32-bit)", L"Run32", true, false);
-    ScanRunKey(HKEY_CURRENT_USER, runOnce, 0, L"HKCU\\…\\RunOnce", nullptr, false, true);
-    ScanRunKey(HKEY_LOCAL_MACHINE, runOnce, KEY_WOW64_64KEY, L"HKLM\\…\\RunOnce", nullptr, false, true);
-    ScanRunKey(HKEY_LOCAL_MACHINE, runOnce, KEY_WOW64_32KEY, L"HKLM\\…\\RunOnce (32-bit)", nullptr, false, true);
-    ScanRunKey(HKEY_CURRENT_USER, pol, 0, L"HKCU\\…\\Policies\\Explorer\\Run", nullptr, false, false);
-    ScanRunKey(HKEY_LOCAL_MACHINE, pol, KEY_WOW64_64KEY, L"HKLM\\…\\Policies\\Explorer\\Run", nullptr, false, false);
-    ScanStartupFolder(FOLDERID_Startup, HKEY_CURRENT_USER, L"Your Startup folder");
-    ScanStartupFolder(FOLDERID_CommonStartup, HKEY_LOCAL_MACHINE, L"All users' Startup folder");
+    ScanRunKey(L"HKCU", run, L"64", L"HKCU\\…\\Run", L"Run", true, false);
+    ScanRunKey(L"HKLM", run, L"64", L"HKLM\\…\\Run", L"Run", true, false);
+    ScanRunKey(L"HKLM", run, L"32", L"HKLM\\…\\Run (32-bit)", L"Run32", true, false);
+    ScanRunKey(L"HKCU", runOnce, L"64", L"HKCU\\…\\RunOnce", nullptr, false, true);
+    ScanRunKey(L"HKLM", runOnce, L"64", L"HKLM\\…\\RunOnce", nullptr, false, true);
+    ScanRunKey(L"HKLM", runOnce, L"32", L"HKLM\\…\\RunOnce (32-bit)", nullptr, false, true);
+    ScanRunKey(L"HKCU", pol, L"64", L"HKCU\\…\\Policies\\Explorer\\Run", nullptr, false, false);
+    ScanRunKey(L"HKLM", pol, L"64", L"HKLM\\…\\Policies\\Explorer\\Run", nullptr, false, false);
+    ScanRemoved();
+    ScanStartupFolder(FOLDERID_Startup, L"HKCU", L"Your Startup folder");
+    ScanStartupFolder(FOLDERID_CommonStartup, L"HKLM", L"All users' Startup folder");
     ScanStoreApps();
     ScanTasks();
     ScanServices();
@@ -1323,11 +1527,49 @@ static HICON StartIcon(StartItem& it) {           // the entry's own small icon,
     }
     return it.icon;
 }
+// ---- switch an entry on / off (with backup, and a UAC prompt when admin rights are needed)
+static DWORD RunElevated(HWND owner, const std::wstring& op) {
+    std::wstring params = L"/startup-set " + Hex(op);
+    SHELLEXECUTEINFOW se = { sizeof se };
+    se.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; se.hwnd = owner; se.lpVerb = L"runas";
+    se.lpFile = g_exe; se.lpParameters = params.c_str(); se.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&se)) return GetLastError();                // ERROR_CANCELLED when UAC is declined
+    DWORD code = ERROR_GEN_FAILURE;
+    if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); GetExitCodeProcess(se.hProcess, &code); CloseHandle(se.hProcess); }
+    return code;
+}
+static void ToggleStart(HWND owner, int i) {
+    if (i < 0 || i >= (int)g_start.size()) return;
+    StartItem it = g_start[i];
+    if (!it.tk) return;
+    bool turnOn = it.state != 1;
+    std::wstring bl, bop; bool hasBackup = ReadBackup(it.id, bl, bop);
+    std::wstring op = turnOn ? (hasBackup ? bop : EnableOp(it)) : DisableOp(it);
+    if (op.empty()) return;
+    if (it.tk == 's' || it.tk == 't' || it.tk == 'r') {             // ask first for services, tasks and removals
+        std::wstring q = turnOn ? L"Let \"" + it.name + L"\" start automatically again" + (hasBackup ? L" (back to: " + bl + L")" : L"") + L"?"
+                                : L"Stop \"" + it.name + L"\" from starting automatically?\n\nHow it is now (" + it.status + L") is saved, so you can switch it back.";
+        if (it.tk == 'r' && !turnOn) q += L"\nThe registry value is removed; switching it back on recreates it exactly.";
+        if (it.admin) q += L"\n\nWindows will ask for administrator approval.";
+        if (MessageBoxW(owner, q.c_str(), L"Startup apps — Llano Fan Sync", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    }
+    DWORD r = it.admin ? ERROR_ACCESS_DENIED : ApplyStartupOp(op);
+    if (r == ERROR_ACCESS_DENIED) r = RunElevated(owner, op);
+    if (r == 0) {
+        if (turnOn) DeleteBackup(it.id);
+        else if (!hasBackup) WriteBackup(it.id, it.tk == 's' ? StartTypeName(it.svcStart, it.svcDelayed) : it.status, RestoreOp(it));
+        Log(L"startup: %s \"%s\" (%s)", turnOn ? L"switched on" : L"switched off", it.name.c_str(), it.source.c_str());
+    } else if (r != ERROR_CANCELLED) {
+        wchar_t msg[512] = L""; FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r, 0, msg, 512, nullptr);
+        MessageBoxW(owner, (L"Couldn't change \"" + it.name + L"\":\n" + msg).c_str(), L"Startup apps — Llano Fan Sync", MB_OK | MB_ICONWARNING);
+    }
+    ScanStartup();
+}
 
 // ======================================================================= UI: custom-drawn, themed (light / dark), scrollable windows
 // No child controls: every widget is painted here and registers a clickable region ("hot") while painting.
 enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_COUNT };
-enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW };
+enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
 enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH };
 enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
@@ -2028,7 +2270,8 @@ static bool StartShown(const StartItem& it) {
 static int PaintStartup(Graphics& g, Win& w, Fonts& F) {     // returns content height (96-dpi units)
     REAL x0 = Sf(16), right = Sf((REAL)w.cw - 16), y = Sf(14);
     Txt(g, L"Startup apps", F.h, P->ink, x0, y);
-    Txt(g, L"Everything Windows starts when you sign in or boot, read straight from where Windows keeps it. Read-only: nothing is changed here.",
+    Txt(g, L"Everything Windows starts when you sign in or boot. Use the switch to turn an entry off or on: how it was is saved first, "
+           L"so switching it back restores exactly that. Admin-only changes ask Windows for approval (UAC) when you make them.",
         F.s, P->sub, x0, y + Sf(24), right - x0);
     y += Sf(54);
     REAL x = x0 + Seg(g, w, F, x0, y, kSFilterName, 8, g_sFilter, G_SFILTER) + Sf(20);
@@ -2051,21 +2294,34 @@ static int PaintStartup(Graphics& g, Win& w, Fonts& F) {     // returns content 
     const REAL rh = Sf(26);
     struct IconAt { HICON ic; int x, y; };
     std::vector<IconAt> icons;
-    int hov = w.hotAct == A_ROW ? w.hotArg : -1; RectF hovR;
+    int hov = (w.hotAct == A_ROW || w.hotAct == A_STOGGLE) ? w.hotArg : -1; RectF hovR;
     for (int i = 0; i < (int)g_start.size(); i++) {
         StartItem& it = g_start[i];
         if (!StartShown(it)) continue;
         RectF r(x0, y, W, rh);
+        AddHot(w, RcF(x0, y, W, rh), A_ROW, i);
         if (i == hov) { SolidBrush hb(Rgb(P->btnHot)); g.FillRectangle(&hb, r); hovR = r; }
         if (HICON ic = StartIcon(it)) icons.push_back({ ic, (int)cIcon, (int)(y + (rh - Sf(16)) / 2) });
         REAL ty = y + (rh - Sf(16)) / 2;
         Txt(g, it.name.c_str(), F.n, P->ink, cName, ty, cPub - cName - Sf(10));
         Txt(g, it.publisher.c_str(), F.n, P->sub, cPub, ty, cStat - cPub - Sf(10));
-        Txt(g, it.status.c_str(), F.n, it.state == 1 ? 0x22C55E : it.state == 0 ? P->sub : P->accent, cStat, ty, cTm - cStat - Sf(10));
+        REAL sx = cStat;
+        if (it.tk) {                         // on / off switch
+            REAL swd = Sf(30), sh = Sf(16), syy = y + (rh - sh) / 2;
+            bool on = it.state == 1, hot = IsHot(w, A_STOGGLE, i);
+            GraphicsPath sp; RoundPath(sp, RectF(sx, syy, swd, sh), sh / 2);
+            SolidBrush sb(Rgb(on ? 0x22C55E : (hot ? P->sub : P->axis))); g.FillPath(&sb, &sp);
+            REAL kr = sh - Sf(4); SolidBrush kb(Rgb(0xFFFFFF));
+            g.FillEllipse(&kb, on ? sx + swd - kr - Sf(2) : sx + Sf(2), syy + Sf(2), kr, kr);
+            AddHot(w, RcF(sx - Sf(3), syy - Sf(4), swd + Sf(6), sh + Sf(8)), A_STOGGLE, i);
+            sx += swd + Sf(8);
+        }
+        std::wstring st = it.status + (it.admin && it.tk ? L"  · admin" : L"");
+        if (!it.wasLabel.empty()) st += L"  · was " + it.wasLabel;
+        Txt(g, st.c_str(), F.n, it.state == 1 ? 0x22C55E : it.state == 0 ? P->sub : P->accent, sx, ty, cTm - sx - Sf(10));
         Txt(g, it.taskMgr ? L"✓" : L"—", F.n, it.taskMgr ? P->ink : P->sub, cTm + Sf(14), ty);
         Txt(g, it.source.c_str(), F.s, P->sub, cWhere, ty + Sf(1), cCmd - cWhere - Sf(10));
         Txt(g, it.command.c_str(), F.s, P->sub, cCmd, ty + Sf(1), right - cCmd);
-        AddHot(w, RcF(x0, y, W, rh), A_ROW, i);
         y += rh;
     }
     if (!shown) { Txt(g, L"Nothing in this view.", F.n, P->sub, x0, y + Sf(10)); y += Sf(40); }
@@ -2080,6 +2336,9 @@ static int PaintStartup(Graphics& g, Win& w, Fonts& F) {     // returns content 
         if (!it.file.empty()) d += L"\nFile:  " + it.file;
         if (!it.publisher.empty()) d += L"\nPublisher:  " + it.publisher;
         d += L"\nStatus:  " + it.status + (it.taskMgr ? L"   ·   listed in Task Manager" : L"   ·   not listed in Task Manager");
+        if (!it.wasLabel.empty()) d += L"\nBefore you changed it here:  " + it.wasLabel + L"  (switching it on restores that)";
+        if (!it.tk) d += L"\nThis one can't be switched off here.";
+        else if (it.admin) d += L"\nChanging it needs administrator approval (Windows asks when you switch it).";
         REAL bw = std::min(W, Sf(760));
         StringFormat sf; RectF m;
         g.MeasureString(d.c_str(), -1, &F.s, RectF(0, 0, bw - Sf(20), 10000), &sf, &m);
@@ -2580,6 +2839,7 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
     case A_EXPAND: OpenWin(a == 3 ? WK_ZHIST : WK_ZGPU + a); break;
     case A_SWATCH: (a / 100 == 0 ? g_s.ovTextColor : g_s.ovBgColor) = (int)(a / 100 == 0 ? kTxtSw : kBgSw)[a % 100]; Save(); OvRender(); break;
     case A_ANCHOR: g_s.ovAnchor = a; Save(); OvRender(); break;
+    case A_STOGGLE: ToggleStart(w.h, a); break;
     }
     InvalidateAll();
 }
@@ -2723,6 +2983,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     g_inst = inst;
+    if (cmd && wcsstr(cmd, L"/startup-set ")) {             // elevated helper (started on demand with a UAC prompt): one change, then exit
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::wstring hex = wcsstr(cmd, L"/startup-set ") + 13;
+        while (!hex.empty() && iswspace(hex.back())) hex.pop_back();
+        DWORD r = ApplyStartupOp(Unhex(hex));
+        CoUninitialize();
+        return (int)r;
+    }
     CreateMutexW(nullptr, TRUE, L"Local\\LlanoFanSync");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {           // already running: just open its window
         HWND w = FindWindowW(kClass, nullptr);
