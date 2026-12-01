@@ -18,10 +18,11 @@ if not defined VSDIR (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
 
 if not exist build mkdir build
-cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /utf-8 src\LlanoFanSync.cpp ^
+rc /nologo /fo build\LlanoFanSync.res src\LlanoFanSync.rc || exit /b 1
+cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /utf-8 src\LlanoFanSync.cpp build\LlanoFanSync.res ^
    /Fo:build\ /Fe:build\LlanoFanSync.exe ^
    /link /SUBSYSTEM:WINDOWS /OPT:REF /MANIFEST:EMBED || exit /b 1
-del /q build\*.obj 2>nul
+del /q build\*.obj build\*.res 2>nul
 
 echo.
 echo Built: %CD%\build\LlanoFanSync.exe

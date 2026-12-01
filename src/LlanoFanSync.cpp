@@ -30,6 +30,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <taskschd.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include <devguid.h>
@@ -58,6 +59,9 @@ namespace Gdiplus { using std::min; using std::max; }
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "taskschd.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "version.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace Gdiplus;
@@ -382,26 +386,58 @@ static void SaveSettings(const Settings& s) {
 static FILETIME IniTime() { WIN32_FILE_ATTRIBUTE_DATA fa = {}; GetFileAttributesExW(g_ini, GetFileExInfoStandard, &fa); return fa.ftLastWriteTime; }
 
 // ======================================================================= start with Windows
+// A "Llano Fan Sync" shortcut in the user's Startup folder. Task Manager > Startup apps lists it straight away (with this
+// exe's icon and name) and can enable / disable it; the switch here follows that. A Run-key entry, by contrast, only
+// shows up in Task Manager after the next sign-in.
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static bool GetStartup() {
+static const wchar_t* kLnkName = L"Llano Fan Sync.lnk";
+static const wchar_t* kApprovedFolder = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+static std::wstring StartupDir() {
+    PWSTR dir = nullptr; std::wstring r;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &dir))) { r = dir; CoTaskMemFree(dir); }
+    return r;
+}
+static bool Exists(const std::wstring& p) { return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+static bool MakeShortcut(const std::wstring& lnk, const wchar_t* args) {
+    IShellLinkW* sl = nullptr; bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) {
+        std::wstring dir = g_exe; dir = dir.substr(0, dir.rfind(L'\\'));
+        sl->SetPath(g_exe); sl->SetArguments(args); sl->SetWorkingDirectory(dir.c_str());
+        sl->SetIconLocation(g_exe, 0); sl->SetDescription(L"Llano Fan Sync: the llano pad follows the laptop's fans");
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf)))) { ok = SUCCEEDED(pf->Save(lnk.c_str(), TRUE)); pf->Release(); }
+        sl->Release();
+    }
+    return ok;
+}
+static bool RunValueExists() {
     HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k)) return false;
-    DWORD sz = 0; bool ok = RegQueryValueExW(k, L"LlanoFanSync", nullptr, nullptr, nullptr, &sz) == ERROR_SUCCESS;
+    bool ok = RegQueryValueExW(k, L"LlanoFanSync", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
     RegCloseKey(k); return ok;
 }
-static void SetStartup(bool on) {
-    HKEY k; if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr)) return;
-    if (on) { std::wstring v = L"\"" + std::wstring(g_exe) + L"\" /background";
-              RegSetValueExW(k, L"LlanoFanSync", 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * 2)); }
-    else RegDeleteValueW(k, L"LlanoFanSync");
-    RegCloseKey(k);
+static void DeleteRunValue() {
+    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k)) return;
+    RegDeleteValueW(k, L"LlanoFanSync"); RegCloseKey(k);
 }
-static void MigrateStartupShortcut() {   // first version used a Startup-folder shortcut; switch it to the Run key
-    PWSTR dir = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &dir))) {
-        std::wstring lnk = std::wstring(dir) + L"\\LlanoFanSync.lnk";
-        if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES && DeleteFileW(lnk.c_str())) SetStartup(true);
-        CoTaskMemFree(dir);
-    }
+static bool GetStartup() {          // on = the shortcut exists and Task Manager hasn't disabled it
+    if (!Exists(StartupDir() + L"\\" + kLnkName)) return false;
+    BYTE b[16] = {}; DWORD sz = sizeof b;
+    if (RegGetValueW(HKEY_CURRENT_USER, kApprovedFolder, kLnkName, RRF_RT_REG_BINARY, nullptr, b, &sz) == ERROR_SUCCESS && sz && (b[0] & 1)) return false;
+    return true;
+}
+static void SetStartup(bool on) {
+    std::wstring lnk = StartupDir() + L"\\" + kLnkName;
+    DeleteRunValue();
+    HKEY k;                          // clear any "disabled" mark Task Manager left, so on really means on
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedFolder, 0, KEY_SET_VALUE, &k)) { RegDeleteValueW(k, kLnkName); RegCloseKey(k); }
+    if (on) MakeShortcut(lnk, L"/background"); else DeleteFileW(lnk.c_str());
+}
+static void MigrateStartup() {      // older versions used the Run key or a "LlanoFanSync.lnk": move to the Startup shortcut
+    std::wstring old = StartupDir() + L"\\LlanoFanSync.lnk";
+    bool had = RunValueExists() || Exists(old);
+    if (Exists(old)) DeleteFileW(old.c_str());
+    if (had) SetStartup(true);
+    else if (Exists(StartupDir() + L"\\" + kLnkName)) MakeShortcut(StartupDir() + L"\\" + kLnkName, L"/background");   // keep it pointing at this exe
 }
 
 // ======================================================================= hardware monitor
@@ -986,15 +1022,317 @@ static void Tick() {
     UpdateTray();
 }
 
+// ======================================================================= startup apps (read-only scan of everything Windows starts)
+// Enabled / disabled is decided exactly like Task Manager: a Run / Startup-folder entry is on unless its
+// Explorer\StartupApproved value starts with an odd byte (02 / 06 = on, 03 / 07 = off).
+enum StartGroup { SG_REG, SG_FOLDER, SG_STORE, SG_TASK, SG_SERVICE, SG_SYSTEM, SG_COUNT };
+struct StartItem {
+    std::wstring name, command, file, source, publisher, status;
+    int group = 0, state = 1;            // state: 1 on, 0 off, -1 not applicable
+    bool taskMgr = false, microsoft = false;
+    HICON icon = nullptr; bool iconTried = false;
+};
+static std::vector<StartItem> g_start;
+static ULONGLONG g_startScanned = 0;
+
+static std::wstring ExpandEnv(const std::wstring& s) {
+    wchar_t b[2048]; DWORD n = ExpandEnvironmentStringsW(s.c_str(), b, 2048);
+    return n && n <= 2048 ? std::wstring(b) : s;
+}
+static std::wstring ExeFromCommand(std::wstring c) {      // "C:\x\y.exe" /arg  ->  C:\x\y.exe
+    while (!c.empty() && iswspace(c[0])) c.erase(0, 1);
+    std::wstring f;
+    if (!c.empty() && c[0] == L'"') { size_t e = c.find(L'"', 1); f = c.substr(1, e == std::wstring::npos ? std::wstring::npos : e - 1); }
+    else {
+        std::wstring low = c; for (auto& ch : low) ch = towlower(ch);
+        size_t e = low.find(L".exe");
+        f = e != std::wstring::npos ? c.substr(0, e + 4) : c.substr(0, c.find(L' '));
+    }
+    if (_wcsnicmp(f.c_str(), L"\\??\\", 4) == 0) f.erase(0, 4);
+    if (_wcsnicmp(f.c_str(), L"\\SystemRoot\\", 12) == 0) f = L"%SystemRoot%\\" + f.substr(12);
+    if (_wcsnicmp(f.c_str(), L"system32\\", 9) == 0) f = L"%SystemRoot%\\" + f;
+    f = ExpandEnv(f);
+    if (!f.empty() && f.find(L'\\') == std::wstring::npos) {    // bare name: look it up like Windows would
+        wchar_t p[MAX_PATH]; if (SearchPathW(nullptr, f.c_str(), L".exe", MAX_PATH, p, nullptr)) f = p;
+    }
+    return f;
+}
+static std::wstring Publisher(const std::wstring& file) {
+    static std::vector<std::pair<std::wstring, std::wstring>> cache;
+    for (auto& c : cache) if (c.first == file) return c.second;
+    std::wstring r;
+    DWORD h = 0, sz = GetFileVersionInfoSizeW(file.c_str(), &h);
+    if (sz) {
+        std::vector<BYTE> b(sz);
+        if (GetFileVersionInfoW(file.c_str(), 0, sz, b.data())) {
+            struct LC { WORD lang, cp; }* tr = nullptr; UINT n = 0;
+            std::vector<std::pair<WORD, WORD>> tries;
+            if (VerQueryValueW(b.data(), L"\\VarFileInfo\\Translation", (void**)&tr, &n) && n >= sizeof(LC)) tries.push_back({ tr[0].lang, tr[0].cp });
+            tries.push_back({ 0x0409, 0x04B0 }); tries.push_back({ 0x0409, 0x04E4 });
+            for (auto& t : tries) {
+                wchar_t q[64]; swprintf(q, 64, L"\\StringFileInfo\\%04x%04x\\CompanyName", t.first, t.second);
+                wchar_t* v = nullptr; UINT len = 0;
+                if (VerQueryValueW(b.data(), q, (void**)&v, &len) && len > 1) { r = v; break; }
+            }
+        }
+    }
+    while (!r.empty() && iswspace(r.back())) r.pop_back();
+    cache.push_back({ file, r });
+    return r;
+}
+static int ApprovedState(HKEY root, const wchar_t* sub, const std::wstring& name) {
+    BYTE b[16] = {}; DWORD sz = sizeof b;
+    if (RegGetValueW(root, (std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\") + sub).c_str(),
+                     name.c_str(), RRF_RT_REG_BINARY, nullptr, b, &sz) != ERROR_SUCCESS || sz == 0) return 1;   // no entry = on
+    return (b[0] & 1) ? 0 : 1;
+}
+static void AddStart(StartItem it) {
+    if (it.file.empty()) it.file = ExeFromCommand(it.command);
+    if (it.publisher.empty() && !it.file.empty()) it.publisher = Publisher(it.file);
+    std::wstring pl = it.publisher, fl = it.file; for (auto& c : pl) c = towlower(c); for (auto& c : fl) c = towlower(c);
+    wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH); std::wstring wl = win; for (auto& c : wl) c = towlower(c);
+    it.microsoft = it.microsoft || pl.find(L"microsoft") != std::wstring::npos || (!fl.empty() && fl.rfind(wl, 0) == 0);
+    g_start.push_back(std::move(it));
+}
+static void ScanRunKey(HKEY root, const wchar_t* path, REGSAM view, const wchar_t* label, const wchar_t* approved, bool tm, bool once) {
+    HKEY k;
+    if (RegOpenKeyExW(root, path, 0, KEY_READ | view, &k) != ERROR_SUCCESS) return;
+    for (DWORD i = 0;; i++) {
+        wchar_t name[512]; DWORD nl = 512, type = 0, dl = 0;
+        if (RegEnumValueW(k, i, name, &nl, nullptr, &type, nullptr, &dl) != ERROR_SUCCESS) break;
+        if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
+        std::vector<wchar_t> d(dl / 2 + 2); DWORD dl2 = dl; nl = 512;
+        if (RegEnumValueW(k, i, name, &nl, nullptr, &type, (BYTE*)d.data(), &dl2) != ERROR_SUCCESS) continue;
+        StartItem it; it.name = name; it.command = d.data(); it.group = SG_REG; it.source = label; it.taskMgr = tm;
+        if (once) { it.state = -1; it.status = L"Runs once"; }
+        else { it.state = approved ? ApprovedState(root, approved, it.name) : 1; it.status = it.state ? L"Enabled" : L"Disabled"; }
+        AddStart(std::move(it));
+    }
+    RegCloseKey(k);
+}
+static std::wstring ResolveLnk(const std::wstring& lnk, std::wstring& args) {
+    std::wstring r; IShellLinkW* sl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) {
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf)))) {
+            if (SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ))) {
+                wchar_t p[MAX_PATH] = {}, a[1024] = {};
+                if (SUCCEEDED(sl->GetPath(p, MAX_PATH, nullptr, 0))) r = p;
+                if (SUCCEEDED(sl->GetArguments(a, 1024))) args = a;
+            }
+            pf->Release();
+        }
+        sl->Release();
+    }
+    return r;
+}
+static void ScanStartupFolder(REFKNOWNFOLDERID id, HKEY approvedRoot, const wchar_t* label) {
+    PWSTR dir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &dir))) return;
+    std::wstring d = dir; CoTaskMemFree(dir);
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((d + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!_wcsicmp(fd.cFileName, L"desktop.ini")) continue;
+        StartItem it; it.group = SG_FOLDER; it.source = label; it.taskMgr = true;
+        std::wstring full = d + L"\\" + fd.cFileName, args;
+        it.name = fd.cFileName;
+        size_t dot = it.name.rfind(L'.'); if (dot != std::wstring::npos && !_wcsicmp(it.name.c_str() + dot, L".lnk")) it.name.erase(dot);
+        std::wstring target = _wcsicmp(fd.cFileName + wcslen(fd.cFileName) - 4, L".lnk") == 0 ? ResolveLnk(full, args) : full;
+        it.file = target; it.command = target.empty() ? full : (L"\"" + target + L"\"" + (args.empty() ? L"" : L" " + args));
+        it.state = ApprovedState(approvedRoot, L"StartupFolder", fd.cFileName); it.status = it.state ? L"Enabled" : L"Disabled";
+        AddStart(std::move(it));
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+static void ScanStoreApps() {      // packaged (Store / MSIX) apps' startup tasks: what Task Manager lists for them
+    const wchar_t* base = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData";
+    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    for (DWORD i = 0;; i++) {
+        wchar_t pkg[256]; DWORD pl = 256;
+        if (RegEnumKeyExW(k, i, pkg, &pl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY pk; if (RegOpenKeyExW(k, pkg, 0, KEY_READ, &pk) != ERROR_SUCCESS) continue;
+        for (DWORD j = 0;; j++) {
+            wchar_t task[256]; DWORD tl = 256;
+            if (RegEnumKeyExW(pk, j, task, &tl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            DWORD st = 0, sz = sizeof st;
+            if (RegGetValueW(pk, task, L"State", RRF_RT_REG_DWORD, nullptr, &st, &sz) != ERROR_SUCCESS) continue;
+            StartItem it; it.group = SG_STORE; it.taskMgr = true; it.source = L"Store app startup task";
+            std::wstring fam = pkg; size_t us = fam.find(L'_'); std::wstring app = us != std::wstring::npos ? fam.substr(0, us) : fam;
+            size_t dot = app.find(L'.'); it.publisher = dot != std::wstring::npos ? app.substr(0, dot) : L"";
+            if (it.publisher.size() == 8 && std::all_of(it.publisher.begin(), it.publisher.end(), iswxdigit)) it.publisher.clear();   // store id, not a name
+            it.name = (dot != std::wstring::npos ? app.substr(dot + 1) : app) + L"  ·  " + task;
+            it.command = std::wstring(L"Package ") + pkg + L", task " + task;
+            it.microsoft = app.rfind(L"Microsoft", 0) == 0 || app.rfind(L"MicrosoftWindows", 0) == 0;
+            static const wchar_t* names[] = { L"Disabled", L"Disabled by you", L"Enabled", L"Disabled by policy", L"Enabled by policy" };
+            it.state = (st == 2 || st == 4) ? 1 : 0; it.status = st < 5 ? names[st] : L"Unknown";
+            g_start.push_back(std::move(it));
+        }
+        RegCloseKey(pk);
+    }
+    RegCloseKey(k);
+}
+static void ScanTaskFolder(ITaskFolder* folder) {
+    IRegisteredTaskCollection* tasks = nullptr;
+    if (SUCCEEDED(folder->GetTasks(TASK_ENUM_HIDDEN, &tasks))) {
+        LONG n = 0; tasks->get_Count(&n);
+        for (LONG i = 1; i <= n; i++) {
+            IRegisteredTask* t = nullptr; VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = i;
+            if (FAILED(tasks->get_Item(v, &t))) continue;
+            ITaskDefinition* def = nullptr;
+            if (SUCCEEDED(t->get_Definition(&def))) {
+                ITriggerCollection* trs = nullptr; std::wstring when;
+                if (SUCCEEDED(def->get_Triggers(&trs))) {
+                    LONG tc = 0; trs->get_Count(&tc);
+                    for (LONG j = 1; j <= tc; j++) {
+                        ITrigger* tr = nullptr; TASK_TRIGGER_TYPE2 ty;
+                        if (SUCCEEDED(trs->get_Item(j, &tr))) {
+                            if (SUCCEEDED(tr->get_Type(&ty))) {
+                                if (ty == TASK_TRIGGER_LOGON && when.find(L"logon") == std::wstring::npos) when += when.empty() ? L"at logon" : L", at logon";
+                                if (ty == TASK_TRIGGER_BOOT && when.find(L"boot") == std::wstring::npos) when += when.empty() ? L"at boot" : L", at boot";
+                            }
+                            tr->Release();
+                        }
+                    }
+                    trs->Release();
+                }
+                if (!when.empty()) {
+                    StartItem it; it.group = SG_TASK; it.source = L"Scheduled task (" + when + L")";
+                    BSTR path = nullptr; if (SUCCEEDED(t->get_Path(&path)) && path) { it.name = path; SysFreeString(path); }
+                    VARIANT_BOOL en = VARIANT_TRUE; t->get_Enabled(&en); it.state = en ? 1 : 0; it.status = en ? L"Enabled" : L"Disabled";
+                    IActionCollection* acts = nullptr;
+                    if (SUCCEEDED(def->get_Actions(&acts))) {
+                        LONG ac = 0; acts->get_Count(&ac);
+                        for (LONG j = 1; j <= ac && it.command.empty(); j++) {
+                            IAction* a = nullptr;
+                            if (SUCCEEDED(acts->get_Item(j, &a))) {
+                                IExecAction* ex = nullptr;
+                                if (SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ex)))) {
+                                    BSTR p = nullptr, ar = nullptr; ex->get_Path(&p); ex->get_Arguments(&ar);
+                                    if (p) { it.file = ExeFromCommand(std::wstring(L"\"") + p + L"\""); it.command = std::wstring(p) + (ar && *ar ? std::wstring(L" ") + ar : L""); }
+                                    SysFreeString(p); SysFreeString(ar); ex->Release();
+                                } else it.command = L"(COM handler)";
+                                a->Release();
+                            }
+                        }
+                        acts->Release();
+                    }
+                    it.microsoft = it.name.rfind(L"\\Microsoft\\", 0) == 0;
+                    AddStart(std::move(it));
+                }
+                def->Release();
+            }
+            t->Release();
+        }
+        tasks->Release();
+    }
+    ITaskFolderCollection* subs = nullptr;
+    if (SUCCEEDED(folder->GetFolders(0, &subs))) {
+        LONG n = 0; subs->get_Count(&n);
+        for (LONG i = 1; i <= n; i++) {
+            ITaskFolder* f = nullptr; VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = i;
+            if (SUCCEEDED(subs->get_Item(v, &f))) { ScanTaskFolder(f); f->Release(); }
+        }
+        subs->Release();
+    }
+}
+static void ScanTasks() {
+    ITaskService* svc = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&svc)))) return;
+    VARIANT e; VariantInit(&e);
+    if (SUCCEEDED(svc->Connect(e, e, e, e))) {
+        ITaskFolder* root = nullptr;
+        BSTR slash = SysAllocString(L"\\");
+        if (SUCCEEDED(svc->GetFolder(slash, &root))) { ScanTaskFolder(root); root->Release(); }
+        SysFreeString(slash);
+    }
+    svc->Release();
+}
+static void ScanServices() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return;
+    DWORD need = 0, count = 0, resume = 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, nullptr, 0, &need, &count, &resume, nullptr);
+    std::vector<BYTE> buf(need + 4096); resume = 0;
+    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr)) {
+        auto* s = (ENUM_SERVICE_STATUS_PROCESSW*)buf.data();
+        for (DWORD i = 0; i < count; i++) {
+            SC_HANDLE h = OpenServiceW(scm, s[i].lpServiceName, SERVICE_QUERY_CONFIG);
+            if (!h) continue;
+            DWORD n2 = 0; QueryServiceConfigW(h, nullptr, 0, &n2);
+            std::vector<BYTE> cb(n2 + 16); auto* cfg = (QUERY_SERVICE_CONFIGW*)cb.data();
+            if (QueryServiceConfigW(h, cfg, (DWORD)cb.size(), &n2) && cfg->dwStartType == SERVICE_AUTO_START) {
+                bool delayed = false;
+                SERVICE_DELAYED_AUTO_START_INFO di = {}; DWORD n3 = 0;
+                if (QueryServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE*)&di, sizeof di, &n3)) delayed = di.fDelayedAutostart != 0;
+                StartItem it; it.group = SG_SERVICE; it.name = s[i].lpDisplayName; it.command = cfg->lpBinaryPathName ? cfg->lpBinaryPathName : L"";
+                it.source = std::wstring(L"Service \"") + s[i].lpServiceName + L"\"";
+                bool running = s[i].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
+                it.state = 1; it.status = std::wstring(delayed ? L"Automatic (delayed)" : L"Automatic") + (running ? L" · running" : L" · stopped");
+                AddStart(std::move(it));
+            }
+            CloseServiceHandle(h);
+        }
+    }
+    CloseServiceHandle(scm);
+}
+static void ScanWinlogon() {
+    const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    for (auto v : { L"Shell", L"Userinit" }) {
+        wchar_t b[1024]; DWORD sz = sizeof b;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, v, RRF_RT_REG_SZ, nullptr, b, &sz) != ERROR_SUCCESS) continue;
+        StartItem it; it.group = SG_SYSTEM; it.name = std::wstring(L"Winlogon ") + v; it.command = b;
+        it.source = L"HKLM\\…\\Winlogon"; it.status = L"Always"; it.state = 1;
+        AddStart(std::move(it));
+    }
+}
+static void ScanStartup() {
+    for (auto& it : g_start) if (it.icon) DestroyIcon(it.icon);
+    g_start.clear();
+    const wchar_t* run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const wchar_t* runOnce = L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+    const wchar_t* pol = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run";
+    ScanRunKey(HKEY_CURRENT_USER, run, 0, L"HKCU\\…\\Run", L"Run", true, false);
+    ScanRunKey(HKEY_LOCAL_MACHINE, run, KEY_WOW64_64KEY, L"HKLM\\…\\Run", L"Run", true, false);
+    ScanRunKey(HKEY_LOCAL_MACHINE, run, KEY_WOW64_32KEY, L"HKLM\\…\\Run (32-bit)", L"Run32", true, false);
+    ScanRunKey(HKEY_CURRENT_USER, runOnce, 0, L"HKCU\\…\\RunOnce", nullptr, false, true);
+    ScanRunKey(HKEY_LOCAL_MACHINE, runOnce, KEY_WOW64_64KEY, L"HKLM\\…\\RunOnce", nullptr, false, true);
+    ScanRunKey(HKEY_LOCAL_MACHINE, runOnce, KEY_WOW64_32KEY, L"HKLM\\…\\RunOnce (32-bit)", nullptr, false, true);
+    ScanRunKey(HKEY_CURRENT_USER, pol, 0, L"HKCU\\…\\Policies\\Explorer\\Run", nullptr, false, false);
+    ScanRunKey(HKEY_LOCAL_MACHINE, pol, KEY_WOW64_64KEY, L"HKLM\\…\\Policies\\Explorer\\Run", nullptr, false, false);
+    ScanStartupFolder(FOLDERID_Startup, HKEY_CURRENT_USER, L"Your Startup folder");
+    ScanStartupFolder(FOLDERID_CommonStartup, HKEY_LOCAL_MACHINE, L"All users' Startup folder");
+    ScanStoreApps();
+    ScanTasks();
+    ScanServices();
+    ScanWinlogon();
+    std::stable_sort(g_start.begin(), g_start.end(), [](const StartItem& a, const StartItem& b) {
+        if (a.group != b.group) return a.group < b.group;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    g_startScanned = GetTickCount64();
+}
+static HICON StartIcon(StartItem& it) {           // the entry's own small icon, loaded on first draw
+    if (!it.iconTried) {
+        it.iconTried = true;
+        if (!it.file.empty() && GetFileAttributesW(it.file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            SHFILEINFOW sfi = {};
+            if (SHGetFileInfoW(it.file.c_str(), 0, &sfi, sizeof sfi, SHGFI_ICON | SHGFI_SMALLICON)) it.icon = sfi.hIcon;
+        }
+    }
+    return it.icon;
+}
+
 // ======================================================================= UI: custom-drawn, themed (light / dark), scrollable windows
 // No child controls: every widget is painted here and registers a clickable region ("hot") while painting.
-enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_COUNT };
-enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR };
-enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE };
-enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK };
-enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE };
+enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_COUNT };
+enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW };
+enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
+enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH };
+enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
 enum { SL_OVOPAC, SL_OVBGOPAC, SL_OVW, SL_OVH };
-enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_EXIT };
+enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_STARTUP, MENU_EXIT };
 static const UINT WM_APP_OVMENU = WM_APP + 3, WM_APP_RELAYOUT = WM_APP + 4;
 
 struct Hot { RECT r; int act, arg; };
@@ -1596,6 +1934,7 @@ static int PaintMain(Graphics& g, Win& w, Fonts& F) {
     x += Toggle(g, w, F, x, y1, L"Show overlay", g_s.ovOn != 0, T_OVERLAY) + Sf(18);
     Button(g, w, F, RectF(x, y1 - Sf(3), Sf(150), Sf(28)), L"Overlay settings…", B_OVSET); x += Sf(170);
     Toggle(g, w, F, x, y1, L"Lock overlay in place (click-through)", g_s.ovLocked != 0, T_OVLOCK, g_s.ovOn != 0);
+    Button(g, w, F, RectF(Sf((REAL)w.cw - 16) - Sf(140), y1 - Sf(3), Sf(140), Sf(28)), L"Startup apps…", B_STARTUP);
     x = Sf(16);
     x += Toggle(g, w, F, x, y2, L"Start with Windows", g_startup, T_STARTUP) + Sf(24);
     Txt(g, L"Update every", F.n, P->ink, x, y2 + Sf(2)); x += TextW(g, L"Update every", F.n) + Sf(6);
@@ -1678,6 +2017,83 @@ static int PaintOvSet(Graphics& g, Win& w, Fonts& F) {      // returns content h
     return (int)(y * 96 / w.dpi) + 1;
 }
 
+// ---- Startup apps window: a read-only table of everything Windows starts
+static int g_sFilter = 0; static bool g_sHideMs = false;
+static const wchar_t* kSFilterName[] = { L"In Task Manager", L"Everything", L"Registry", L"Startup folders", L"Store apps",
+                                         L"Scheduled tasks", L"Services", L"System" };
+static bool StartShown(const StartItem& it) {
+    if (g_sHideMs && it.microsoft) return false;
+    return g_sFilter == 0 ? it.taskMgr : g_sFilter == 1 ? true : it.group == g_sFilter - 2;
+}
+static int PaintStartup(Graphics& g, Win& w, Fonts& F) {     // returns content height (96-dpi units)
+    REAL x0 = Sf(16), right = Sf((REAL)w.cw - 16), y = Sf(14);
+    Txt(g, L"Startup apps", F.h, P->ink, x0, y);
+    Txt(g, L"Everything Windows starts when you sign in or boot, read straight from where Windows keeps it. Read-only: nothing is changed here.",
+        F.s, P->sub, x0, y + Sf(24), right - x0);
+    y += Sf(54);
+    REAL x = x0 + Seg(g, w, F, x0, y, kSFilterName, 8, g_sFilter, G_SFILTER) + Sf(20);
+    Toggle(g, w, F, x, y + Sf(2), L"Hide Microsoft entries", g_sHideMs, T_HIDEMS);
+    Button(g, w, F, RectF(right - Sf(96), y, Sf(96), Sf(26)), L"Refresh", B_SREFRESH);
+    y += Sf(38);
+    int shown = 0, on = 0; for (auto& it : g_start) if (StartShown(it)) { shown++; if (it.state == 1) on++; }
+    wchar_t t[256];
+    swprintf(t, 256, L"%d entries, %d enabled.    Enabled / Disabled is exactly what Task Manager shows (Explorer\\StartupApproved).    ✓ = listed in Task Manager › Startup apps.",
+             shown, on);
+    Txt(g, t, F.s, P->sub, x0, y, right - x0);
+    y += Sf(28);
+    REAL W = right - x0, cIcon = x0 + Sf(6), cName = x0 + Sf(30), cPub = x0 + W * 0.25f, cStat = x0 + W * 0.40f, cTm = x0 + W * 0.535f,
+         cWhere = x0 + W * 0.59f, cCmd = x0 + W * 0.76f;
+    const wchar_t* heads[] = { L"Name", L"Publisher", L"Status", L"Task Mgr", L"Where", L"Command" };
+    const REAL hx[] = { cName, cPub, cStat, cTm, cWhere, cCmd };
+    for (int i = 0; i < 6; i++) Txt(g, heads[i], F.sb, P->sub, hx[i], y);
+    y += Sf(22);
+    Pen line(Rgb(P->line), Sf(1)); g.DrawLine(&line, x0, y - Sf(3), right, y - Sf(3));
+    const REAL rh = Sf(26);
+    struct IconAt { HICON ic; int x, y; };
+    std::vector<IconAt> icons;
+    int hov = w.hotAct == A_ROW ? w.hotArg : -1; RectF hovR;
+    for (int i = 0; i < (int)g_start.size(); i++) {
+        StartItem& it = g_start[i];
+        if (!StartShown(it)) continue;
+        RectF r(x0, y, W, rh);
+        if (i == hov) { SolidBrush hb(Rgb(P->btnHot)); g.FillRectangle(&hb, r); hovR = r; }
+        if (HICON ic = StartIcon(it)) icons.push_back({ ic, (int)cIcon, (int)(y + (rh - Sf(16)) / 2) });
+        REAL ty = y + (rh - Sf(16)) / 2;
+        Txt(g, it.name.c_str(), F.n, P->ink, cName, ty, cPub - cName - Sf(10));
+        Txt(g, it.publisher.c_str(), F.n, P->sub, cPub, ty, cStat - cPub - Sf(10));
+        Txt(g, it.status.c_str(), F.n, it.state == 1 ? 0x22C55E : it.state == 0 ? P->sub : P->accent, cStat, ty, cTm - cStat - Sf(10));
+        Txt(g, it.taskMgr ? L"✓" : L"—", F.n, it.taskMgr ? P->ink : P->sub, cTm + Sf(14), ty);
+        Txt(g, it.source.c_str(), F.s, P->sub, cWhere, ty + Sf(1), cCmd - cWhere - Sf(10));
+        Txt(g, it.command.c_str(), F.s, P->sub, cCmd, ty + Sf(1), right - cCmd);
+        AddHot(w, RcF(x0, y, W, rh), A_ROW, i);
+        y += rh;
+    }
+    if (!shown) { Txt(g, L"Nothing in this view.", F.n, P->sub, x0, y + Sf(10)); y += Sf(40); }
+    if (!icons.empty()) {                    // the entries' own icons (GDI, so in device coordinates)
+        HDC dc = g.GetHDC();
+        for (auto& ic : icons) DrawIconEx(dc, ic.x - w.sx, ic.y - w.sy, ic.ic, S(16), S(16), 0, nullptr, DI_NORMAL);
+        g.ReleaseHDC(dc);
+    }
+    if (hov >= 0 && hov < (int)g_start.size()) {   // full details of the row under the mouse
+        StartItem& it = g_start[hov];
+        std::wstring d = L"Name:  " + it.name + L"\nWhere:  " + it.source + L"\nCommand:  " + it.command;
+        if (!it.file.empty()) d += L"\nFile:  " + it.file;
+        if (!it.publisher.empty()) d += L"\nPublisher:  " + it.publisher;
+        d += L"\nStatus:  " + it.status + (it.taskMgr ? L"   ·   listed in Task Manager" : L"   ·   not listed in Task Manager");
+        REAL bw = std::min(W, Sf(760));
+        StringFormat sf; RectF m;
+        g.MeasureString(d.c_str(), -1, &F.s, RectF(0, 0, bw - Sf(20), 10000), &sf, &m);
+        REAL bh = m.Height + Sf(16), bx = std::min(right - bw, cName);
+        RECT rc; GetClientRect(w.h, &rc);
+        REAL by = hovR.GetBottom() + Sf(4);
+        if (by + bh > w.sy + rc.bottom) by = hovR.Y - bh - Sf(4);
+        GraphicsPath tp; RoundPath(tp, RectF(bx, by, bw, bh), Sf(6));
+        SolidBrush tb(Rgb(P->tipBg, 245)); g.FillPath(&tb, &tp);
+        SolidBrush tt(Rgb(P->tipInk)); g.DrawString(d.c_str(), -1, &F.s, RectF(bx + Sf(10), by + Sf(8), bw - Sf(20), bh), &sf, &tt);
+    }
+    return (int)((y + Sf(24)) * 96 / w.dpi) + 1;
+}
+
 static void PaintWin(Win& w, HDC hdc) {
     RECT rc; GetClientRect(w.h, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
@@ -1697,6 +2113,7 @@ static void PaintWin(Win& w, HDC hdc) {
         case WK_MAIN: needH = PaintMain(g, w, F); break;
         case WK_ZHIST: needH = PaintZoomHist(g, w, F); break;
         case WK_OVSET: needH = PaintOvSet(g, w, F); break;
+        case WK_STARTUP: needH = std::max(400, PaintStartup(g, w, F)); break;
         default: PaintZoomCurve(g, w, F); break;
         }
     }
@@ -1806,10 +2223,11 @@ static void OpenWin(int kind) {
     EnsureGdip();
     if (!w.h) {
         static const wchar_t* titles[WK_COUNT] = { L"Llano Fan Sync", L"GPU fan → pad curve — Llano Fan Sync", L"CPU fan → pad curve — Llano Fan Sync",
-                                                   L"System fan → pad curve — Llano Fan Sync", L"History — Llano Fan Sync", L"Overlay settings — Llano Fan Sync" };
+                                                   L"System fan → pad curve — Llano Fan Sync", L"History — Llano Fan Sync", L"Overlay settings — Llano Fan Sync",
+                                                   L"Startup apps — Llano Fan Sync" };
         w.kind = kind;
-        w.minW = kind == WK_OVSET ? 660 : kind == WK_ZHIST ? 620 : 440;
-        w.minH = kind == WK_OVSET ? 900 : kind == WK_ZHIST ? 420 : 340;
+        w.minW = kind == WK_OVSET ? 660 : kind == WK_ZHIST ? 620 : kind == WK_STARTUP ? 1040 : 440;
+        w.minH = kind == WK_OVSET ? 900 : kind == WK_ZHIST ? 420 : kind == WK_STARTUP ? 400 : 340;
         CreateWindowExW(0, kWinClass, titles[kind], WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 200, 200, nullptr, nullptr, g_inst, &w);
         if (!w.h) return;
         ThemeWindow(w.h);
@@ -1819,6 +2237,7 @@ static void OpenWin(int kind) {
         else CenterOnWork(w.h, ww * 85 / 100, wh * 85 / 100);
         Layout(w);
     }
+    if (kind == WK_STARTUP) { ScanStartup(); InvalidateRect(w.h, nullptr, FALSE); }
     if (IsIconic(w.h)) ShowWindow(w.h, SW_RESTORE); else ShowWindow(w.h, SW_SHOW);
     SetForegroundWindow(w.h);
     UpdateActivity();
@@ -2080,6 +2499,7 @@ static void ShowMenu(POINT pt) {
     AppendMenuW(mn, MF_STRING | (g_s.ovOn ? MF_CHECKED : 0), MENU_OVERLAY, L"Show overlay");
     AppendMenuW(mn, MF_STRING | (g_s.ovLocked ? MF_CHECKED : 0) | (g_s.ovOn ? 0 : MF_GRAYED), MENU_OVLOCK, L"Lock overlay in place (click-through)");
     AppendMenuW(mn, MF_STRING, MENU_OVSET, L"Overlay settings…");
+    AppendMenuW(mn, MF_STRING, MENU_STARTUP, L"Startup apps…");
     AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mn, MF_STRING, MENU_EXIT, L"Exit");
     SetMenuDefaultItem(mn, MENU_OPEN, FALSE);
@@ -2093,6 +2513,7 @@ static void ShowMenu(POINT pt) {
     case MENU_OVERLAY: g_s.ovOn = !g_s.ovOn; Save(); OvApply(); break;
     case MENU_OVLOCK: g_s.ovLocked = !g_s.ovLocked; Save(); OvApply(); break;
     case MENU_OVSET: OpenWin(WK_OVSET); break;
+    case MENU_STARTUP: OpenWin(WK_STARTUP); break;
     case MENU_EXIT: DestroyWindow(g_w[WK_MAIN].h); break;
     }
     InvalidateAll();
@@ -2109,11 +2530,14 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
         case T_RECORD: g_s.recordHidden = !g_s.recordHidden; Save(); UpdateActivity(); break;
         case T_OVBG: g_s.ovBg = !g_s.ovBg; Save(); OvRender(); break;
         case T_OVOUTLINE: g_s.ovOutline = !g_s.ovOutline; Save(); OvRender(); break;
+        case T_HIDEMS: g_sHideMs = !g_sHideMs; break;
         }
         break;
     case A_BUTTON:
         switch (a) {
         case B_OVSET: OpenWin(WK_OVSET); break;
+        case B_STARTUP: OpenWin(WK_STARTUP); break;
+        case B_SREFRESH: ScanStartup(); break;
         case B_TAKEBACK: SetPaused(false); Tick(); break;
         case B_PICK: w.pick = !w.pick; break;
         case B_HIDE: HideUi(); break;
@@ -2139,6 +2563,7 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
         case G_OVRANGE: g_s.ovRange = i; break;
         case G_OVLAYOUT: g_s.ovLayout = i; break;
         case G_OVSIZE: g_s.ovSize = i; break;
+        case G_SFILTER: g_sFilter = i; ScrollTo(w, SB_VERT, 0); break;
         }
         Save(); OvRender();
         break;
@@ -2263,7 +2688,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
     case WM_SETCURSOR:
         if (LOWORD(l) == HTCLIENT) {
             POINT p; GetCursorPos(&p); ScreenToClient(h, &p); p.x += w.sx; p.y += w.sy; int gi, pi;
-            if (w.dragG >= 0 || HotAt(w, p.x, p.y) || HitPoint(w, p.x, p.y, gi, pi)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+            const Hot* hp = HotAt(w, p.x, p.y);
+            if (w.dragG >= 0 || (hp && hp->act != A_ROW) || HitPoint(w, p.x, p.y, gi, pi)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
             if (PlotAt(w, p.x, p.y) >= 0 || PtInRect(&w.histPlot, p)) { SetCursor(LoadCursorW(nullptr, IDC_CROSS)); return TRUE; }
         }
         break;
@@ -2304,12 +2730,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);      // shortcuts, Task Scheduler (Startup apps window)
 
     GetModuleFileNameW(nullptr, g_exe, MAX_PATH);
     wchar_t dir[MAX_PATH]; wcscpy(dir, g_exe); *wcsrchr(dir, L'\\') = 0;
     swprintf(g_ini, MAX_PATH, L"%s\\LlanoFanSync.ini", dir);
     swprintf(g_log, MAX_PATH, L"%s\\LlanoFanSync.log", dir);
-    MigrateStartupShortcut();
+    MigrateStartup();
     EnumDisks();
     LoadSettings(g_s); g_iniT = IniTime();
     g_paused = GetPrivateProfileIntW(L"sync", L"paused", 0, g_ini) != 0;
@@ -2319,7 +2746,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     WNDCLASSEXW wc = { sizeof wc };
     wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    LoadIconMetric(inst, MAKEINTRESOURCEW(1), LIM_LARGE, &wc.hIcon);     // the embedded app icon (all sizes)
+    LoadIconMetric(inst, MAKEINTRESOURCEW(1), LIM_SMALL, &wc.hIconSm);
     RegisterClassExW(&wc);
     wc.lpszClassName = kWinClass; RegisterClassExW(&wc);
 

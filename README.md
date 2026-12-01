@@ -27,7 +27,12 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
   background on/off, colour and opacity; text colour, size and outline; overall opacity; 9 anchor positions or drag it
   anywhere; lock it in place to make it click-through.
 - **Light / dark / follow Windows** theme. Every window resizes and scrolls when smaller than its content.
-- **Starts with Windows** (optional) straight into the tray.
+- **Starts with Windows** (optional) straight into the tray, through a shortcut in your Startup folder, so it shows up in
+  Task Manager › Startup apps right away with its own icon, name and publisher (and can be disabled there).
+- **Startup apps window:** a read-only list of everything Windows starts at sign-in or boot: the Run / RunOnce keys
+  (per-user, machine 64- and 32-bit, policies), both Startup folders, Store apps' startup tasks, scheduled tasks that run
+  at logon or boot, automatic services and Winlogon. Status is exactly what Task Manager shows (it reads the same
+  `Explorer\StartupApproved` data), and each entry says whether Task Manager lists it at all.
 - **Close to zero cost:** about 0.005 % of the CPU and ~3 MB of RAM in the tray (measured on an i9-13980HX).
 
 ![History window](docs/history-window.png)
@@ -58,15 +63,40 @@ The result is `build\LlanoFanSync.exe` (a single self-contained exe, the C runti
 Building by hand from a *x64 Native Tools Command Prompt*:
 
 ```bat
-cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /utf-8 src\LlanoFanSync.cpp /Fe:LlanoFanSync.exe ^
-   /link /SUBSYSTEM:WINDOWS /OPT:REF /MANIFEST:EMBED
+rc /nologo /fo LlanoFanSync.res src\LlanoFanSync.rc
+cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /utf-8 src\LlanoFanSync.cpp LlanoFanSync.res ^
+   /Fe:LlanoFanSync.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /MANIFEST:EMBED
 ```
+
+`src\LlanoFanSync.rc` embeds the icon (`assets\LlanoFanSync.ico`) and the version info Task Manager displays.
+The icon is drawn by `tools\make-icon.ps1` (every size rendered natively, 16 to 256 px):
+
+```bat
+powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1
+```
+
+<img src="assets/icon-256.png" width="96" alt="Icon">
+
+## Repository layout
+
+| Path | What |
+|------|------|
+| `src/LlanoFanSync.cpp` | the whole app (one file) |
+| `src/LlanoFanSync.rc` | icon + version info |
+| `assets/` | `LlanoFanSync.ico`, `icon-256.png` |
+| `tools/make-icon.ps1` | regenerates the icon |
+| `build.bat` | finds Visual Studio and builds `build\LlanoFanSync.exe` |
+| `docs/` | screenshots |
 
 ## Install and run
 
 1. Copy `LlanoFanSync.exe` to a folder of your choice, for example `%LOCALAPPDATA%\LlanoFanSync`.
 2. Run it. The window opens and a tray icon showing the pad's speed appears.
-3. Tick **Start with Windows** to start it at login, minimised to the tray (`/background`).
+3. Tick **Start with Windows** to start it at login, minimised to the tray (`/background`). This puts a
+   "Llano Fan Sync" shortcut in your Startup folder, so it appears in Task Manager › Startup apps immediately.
+   (Older versions used the `HKCU\…\Run` key; they're moved over automatically. Windows only lists Run-key entries in
+   Task Manager after the next sign-in, Startup-folder shortcuts straight away.)
+4. Optionally make a desktop shortcut to the exe.
 
 Closing the window hides it to the tray; use the tray menu's **Exit** to quit. Starting the exe again while it runs
 just opens the existing window.
