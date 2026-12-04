@@ -17,7 +17,8 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
   turns itself off, so the pad stays where you put it. Tick the switch again (or press *Turn sync back on*) to hand
   the pad back to the curves. The switch's state is remembered across restarts.
 - **Live monitor:** fan rpm and %, CPU / GPU / system temperatures, CPU P-core and E-core clocks and usage,
-  GPU clock, usage and power, CPU package / cores / iGPU power, memory used and committed, per-disk temperature,
+  GPU clock, usage, power and memory (VRAM used, and its temperature where the driver reports it),
+  CPU package / cores / iGPU power, memory used and committed, per-disk temperature,
   active time and read / write MB/s, FPS of the game in front, and the pad's speed, rpm and estimated noise.
 - **History chart:** tick any combination of sensors. Each unit (%, rpm, °C, W, MHz, GB, MB/s, fps, dB) gets its own
   band on one shared time axis, so you can line up a power spike with the temperature and fan change it caused.

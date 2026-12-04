@@ -176,7 +176,7 @@ enum {
     H_GPUF, H_CPUF, H_SYSF, H_PAD, H_GPURPM, H_CPURPM, H_SYSRPM, H_PADRPM, H_PADDB,
     H_GPUT, H_CPUT, H_SYST, H_GPUW, H_CPUW, H_COREW, H_IGPUW,
     H_GPUCLK, H_GPUMEM, H_PCLK, H_ECLK, H_GPUUSE, H_PUSE, H_EUSE, H_ALLUSE,
-    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_FPS,
+    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_VRAMPCT, H_VRAMGB, H_VRAMT, H_FPS,
     H_DISK, H_COUNT = H_DISK + 4 * kMaxDisk          // per disk: temperature, active time %, read MB/s, write MB/s
 };
 enum Unit { U_PCT, U_RPM, U_C, U_W, U_MHZ, U_GB, U_MBS, U_FPS, U_DB, U_COUNT };
@@ -220,13 +220,17 @@ static SeriesDef kSeries[H_COUNT] = {
     { L"ram_gb",    L"Memory used",          L"RAM",      0xEAB308, U_GB, 5 },
     { L"commit_pct", L"Committed % of limit", L"Commit",  0xF97316, U_PCT, 5 },
     { L"commit_gb", L"Committed",            L"Commit",   0xF97316, U_GB, 5 },
+    { L"vram_pct",  L"GPU memory used %",    L"VRAM",     0x84CC16, U_PCT, 5 },
+    { L"vram_gb",   L"GPU memory used",      L"VRAM",     0x84CC16, U_GB, 5 },
+    { L"vram_temp", L"GPU memory temperature", L"VRAM temp", 0xA3E635, U_C, 5 },
     { L"fps",       g_fpsName,               L"FPS",      0xF43F5E, U_FPS, 6 },
     DISK_SERIES(0, 0xF59E0B, 0x06B6D4, 0x22C55E, 0xEF4444),
     DISK_SERIES(1, 0xD946EF, 0x3B82F6, 0x84CC16, 0xFB7185),
     DISK_SERIES(2, 0xA3A3A3, 0x14B8A6, 0x4ADE80, 0xF472B6),
     DISK_SERIES(3, 0x78716C, 0x6366F1, 0xBEF264, 0xFDA4AF),
 };
-static bool SeriesShown(int i) { return i < H_DISK || g_diskPresent[(i - H_DISK) / 4]; }
+static bool g_vramTempOk = false;     // the driver reports VRAM temperature (often not on GeForce laptops)
+static bool SeriesShown(int i) { if (i == H_VRAMT) return g_vramTempOk; return i < H_DISK || g_diskPresent[(i - H_DISK) / 4]; }
 static unsigned long long ShownMask() { unsigned long long m = 0; for (int i = 0; i < H_COUNT; i++) if (SeriesShown(i)) m |= 1ull << i; return m; }
 // Physical disks (up to 4) and their drive letters; names like "C: temperature". Opening a disk with no access rights never spins it up.
 static void EnumDisks() {
@@ -468,6 +472,10 @@ struct Monitor {
     HMODULE nv = nullptr; void* dev = nullptr; bool nvInit = false;
     nvmlFn0 nInit = nullptr, nShutdown = nullptr; nvmlHandleFn nHandle = nullptr;
     nvmlU1Fn nTemp = nullptr, nClock = nullptr; nvmlUFn nPower = nullptr; nvmlUtilFn nUtil = nullptr; nvmlNameFn nName = nullptr;
+    struct NvMem { unsigned long long total, free, used; };
+    struct NvField { unsigned int fieldId, scopeId; long long timestamp, latencyUsec; int valueType, ret; union { double d; unsigned int ui; unsigned long long ull; long long sll; int si; } v; };
+    int (*nMem)(void*, NvMem*) = nullptr; int (*nFields)(void*, int, NvField*) = nullptr;
+    bool vramTempTried = false;
     DEVINST gpuInst = 0;
     HANDLE diskH[kMaxDisk] = {};
     ULONGLONG diskTAt[kMaxDisk] = {};
@@ -475,6 +483,7 @@ struct Monitor {
     bool have = false;                // CPU clocks + usage ready
     double pGHz = 0, eGHz = 0, pUse = 0, eUse = 0, allUse = 0, cpuW = -1, coresW = -1, igpuW = -1, sysT = -1000;
     int gpuT = -1, gpuClk = -1, gpuMem = -1, gpuUse = -1; double gpuW = -1;
+    double vramGB = -1, vramTotal = -1, vramPct = -1, vramT = -1000;    // GPU memory
     int gpuState = 0;                 // 1 = D0 active, 4 = D3 asleep, 0 = unknown / not read
     double ramPct = -1, ramGB = -1, ramTotal = -1, commitPct = -1, commitGB = -1;
     double dT[kMaxDisk] = { -1000, -1000, -1000, -1000 }, dAct[kMaxDisk] = { -1, -1, -1, -1 }, dRd[kMaxDisk] = { -1, -1, -1, -1 }, dWr[kMaxDisk] = { -1, -1, -1, -1 };
@@ -547,6 +556,8 @@ struct Monitor {
             nTemp = (nvmlU1Fn)GetProcAddress(nv, "nvmlDeviceGetTemperature"); nClock = (nvmlU1Fn)GetProcAddress(nv, "nvmlDeviceGetClockInfo");
             nPower = (nvmlUFn)GetProcAddress(nv, "nvmlDeviceGetPowerUsage"); nUtil = (nvmlUtilFn)GetProcAddress(nv, "nvmlDeviceGetUtilizationRates");
             nName = (nvmlNameFn)GetProcAddress(nv, "nvmlDeviceGetName");
+            nMem = (int (*)(void*, NvMem*))GetProcAddress(nv, "nvmlDeviceGetMemoryInfo");
+            nFields = (int (*)(void*, int, NvField*))GetProcAddress(nv, "nvmlDeviceGetFieldValues");
         }
         if (!nInit || !nHandle || nInit() != 0) return false;
         if (nHandle(0, &dev) != 0) { nShutdown(); return false; }
@@ -625,7 +636,7 @@ struct Monitor {
         // NVIDIA GPU (never woken up)
         if (f & M_GPU) {
             gpuState = GpuPowerState();
-            if (gpuState == 4) { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; }
+            if (gpuState == 4) { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; vramGB = vramPct = 0; vramT = -1000; }   // asleep: no VRAM in use
             else if (NvUp()) {
                 unsigned v = 0; NvUtil u = {};
                 gpuT = (nTemp && nTemp(dev, 0, &v) == 0) ? (int)v : -1;
@@ -633,8 +644,18 @@ struct Monitor {
                 gpuMem = (nClock && nClock(dev, 2, &v) == 0) ? (int)v : -1;
                 gpuW = (nPower && nPower(dev, &v) == 0) ? v / 1000.0 : -1;
                 gpuUse = (nUtil && nUtil(dev, &u) == 0) ? (int)u.gpu : -1;
+                NvMem m = {};
+                if (nMem && nMem(dev, &m) == 0 && m.total) { vramTotal = m.total / 1073741824.0; vramGB = m.used / 1073741824.0; vramPct = 100.0 * m.used / m.total; }
+                else vramGB = vramPct = -1;
+                vramT = -1000;                 // VRAM temperature: NVML_FI_DEV_MEMORY_TEMP (82); many GeForce cards don't report it
+                if (nFields && (!vramTempTried || g_vramTempOk)) {
+                    NvField fv = {}; fv.fieldId = 82;
+                    bool ok = nFields(dev, 1, &fv) == 0 && fv.ret == 0;
+                    if (ok) { double t = fv.valueType == 0 ? fv.v.d : (double)fv.v.ui; if (t > 0 && t < 150) { vramT = t; g_vramTempOk = true; } }
+                    vramTempTried = true;
+                }
             }
-        } else { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; gpuState = 0; }
+        } else { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; gpuState = 0; vramGB = vramPct = -1; vramT = -1000; }
         // memory (one system call)
         if (f & M_RAM) {
             MEMORYSTATUSEX ms = { sizeof ms };
@@ -963,6 +984,8 @@ static void Record() {
         s.v[H_PCLK] = (float)(M.pGHz * 1000); s.v[H_PUSE] = (float)M.pUse; s.v[H_ALLUSE] = (float)M.allUse;
         if (M.hybrid) { s.v[H_ECLK] = (float)(M.eGHz * 1000); s.v[H_EUSE] = (float)M.eUse; }
     }
+    if (M.vramGB >= 0) { s.v[H_VRAMGB] = (float)M.vramGB; s.v[H_VRAMPCT] = (float)M.vramPct; }
+    if (M.vramT > -100) s.v[H_VRAMT] = (float)M.vramT;
     if (M.gpuState == 4) { s.v[H_GPUW] = 0; s.v[H_GPUUSE] = 0; }        // asleep
     else {
         if (M.gpuT >= 0) s.v[H_GPUT] = (float)M.gpuT;
@@ -2012,7 +2035,12 @@ static void DrawCard(Graphics& g, Fonts& F, int idx, RectF rc) {
         bool asleep = M.gpuState == 4;
         k[0] = L"Temperature"; if (asleep) wcscpy(v[0], L"asleep (not woken)"); else temp(v[0], M.gpuT);
         k[2] = L"Clock";       if (M.gpuClk >= 0) swprintf(v[2], 96, L"%d MHz · mem %d", M.gpuClk, M.gpuMem); else wcscpy(v[2], asleep ? L"asleep" : L"—");
-        k[3] = L"Usage";       if (M.gpuUse >= 0) swprintf(v[3], 96, L"%d%%", M.gpuUse); else wcscpy(v[3], asleep ? L"0% (asleep)" : L"—");
+        k[3] = L"Usage";
+        if (M.gpuUse >= 0) {
+            if (M.vramGB >= 0 && M.vramTotal > 0) swprintf(v[3], 96, L"%d%%  ·  VRAM %.1f / %.0f GB%s", M.gpuUse, M.vramGB, M.vramTotal, L"");
+            else swprintf(v[3], 96, L"%d%%", M.gpuUse);
+            if (M.vramT > -100) { wchar_t tt[32]; swprintf(tt, 32, L"  ·  %.0f °C", M.vramT); wcscat(v[3], tt); }
+        } else wcscpy(v[3], asleep ? L"0% (asleep)" : L"—");
         k[4] = L"Power";       if (M.gpuW >= 0) swprintf(v[4], 96, L"%.1f W", M.gpuW); else wcscpy(v[4], asleep ? L"~0 W (asleep)" : L"—");
     } else if (idx == 1) {
         k[0] = L"Temperature"; temp(v[0], L.cpuT >= 0 ? L.cpuT : -1000);
@@ -2457,7 +2485,7 @@ static int MonFlags(unsigned long long& need) {
     if (any({ H_PCLK, H_ECLK, H_PUSE, H_EUSE, H_ALLUSE })) f |= M_CPU;
     if (any({ H_CPUW, H_COREW, H_IGPUW })) f |= M_POW;
     if (any({ H_SYST })) f |= M_TZ;
-    if (any({ H_GPUT, H_GPUW, H_GPUCLK, H_GPUMEM, H_GPUUSE })) f |= M_GPU;
+    if (any({ H_GPUT, H_GPUW, H_GPUCLK, H_GPUMEM, H_GPUUSE, H_VRAMPCT, H_VRAMGB, H_VRAMT })) f |= M_GPU;
     if (any({ H_CPUT })) f |= M_CPUT;
     if (any({ H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB })) f |= M_RAM;
     if (any({ H_FPS })) f |= M_FPS;
