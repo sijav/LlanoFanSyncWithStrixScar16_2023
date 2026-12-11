@@ -1597,7 +1597,7 @@ static void ToggleStart(HWND owner, int i) {
 // ======================================================================= VRAM by app (GeForce only; read only while its window is open)
 // Per-process "Dedicated Usage" from PDH "GPU Process Memory" (what Task Manager > Details > Dedicated GPU memory shows),
 // filtered to the NVIDIA adapter's LUID (found with DXGI). Neither wakes a sleeping GPU.
-struct VramProc { DWORD pid = 0; double mb = 0; std::wstring name, file; HICON icon = nullptr; bool iconTried = false; };
+struct VramProc { DWORD pid = 0; double mb = 0; std::wstring name, file; HICON icon = nullptr; bool iconTried = false; int pref = 0; };
 static std::vector<VramProc> g_vram;
 static PDH_HQUERY g_vq = nullptr;
 static PDH_HCOUNTER g_vcProc = nullptr, g_vcAdapter = nullptr;
@@ -1619,6 +1619,58 @@ static bool FindGeForce() {
     }
     f->Release();
     return g_gfLuid[0] != 0;
+}
+// ---- per-app GPU preference: the same value Windows Settings > Display > Graphics writes
+//   HKCU\Software\Microsoft\DirectX\UserGpuPreferences, value = exe path, data "GpuPreference=1;" (1 power saving = Intel,
+//   2 high performance = GeForce, 0 / none = let Windows decide). The previous data is kept in [gpu_backup] in the ini so
+//   switching "Use Intel" off restores exactly what was there. An app picks its GPU when it starts.
+static const wchar_t* kGpuPrefKey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+static std::vector<std::wstring> g_gpuChanged;          // switched this session: "restart it to apply"
+static std::vector<std::wstring> g_movedList;           // "Moved to Intel here" rows, as last drawn
+static bool ReadGpuPref(const std::wstring& exe, std::wstring& val) {
+    wchar_t b[1024]; DWORD sz = sizeof b;
+    if (RegGetValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str(), RRF_RT_REG_SZ, nullptr, b, &sz) != ERROR_SUCCESS) return false;
+    val = b; return true;
+}
+static int GpuPrefOf(const std::wstring& exe) {
+    std::wstring v; if (!ReadGpuPref(exe, v)) return 0;
+    size_t p = v.find(L"GpuPreference="); return p == std::wstring::npos ? 0 : _wtoi(v.c_str() + p + 14);
+}
+static bool GpuChanged(const std::wstring& exe) { for (auto& c : g_gpuChanged) if (!_wcsicmp(c.c_str(), exe.c_str())) return true; return false; }
+static DWORD SetUseIntel(const std::wstring& exe, bool on) {
+    std::wstring cur; bool had = ReadGpuPref(exe, cur);
+    wchar_t bk[2048] = L""; GetPrivateProfileStringW(L"gpu_backup", Hex(exe).c_str(), L"", bk, 2048, g_ini);
+    DWORD r = 0;
+    if (on) {
+        if (!*bk) WritePrivateProfileStringW(L"gpu_backup", Hex(exe).c_str(), had ? (L"v" + Hex(cur)).c_str() : L"none", g_ini);
+        std::wstring rest;                                     // keep the app's other DirectX settings
+        for (auto& tok : Split(had ? cur : L"", L';')) if (!tok.empty() && tok.rfind(L"GpuPreference=", 0) != 0) rest += tok + L";";
+        std::wstring v = L"GpuPreference=1;" + rest;
+        r = RegSetKeyValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str(), REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2));
+    } else if (*bk) {                                          // put back exactly what was there
+        std::wstring b = bk;
+        if (b == L"none") { r = RegDeleteKeyValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str()); if (r == ERROR_FILE_NOT_FOUND) r = 0; }
+        else { std::wstring v = Unhex(b.substr(1)); r = RegSetKeyValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str(), REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2)); }
+        if (!r) WritePrivateProfileStringW(L"gpu_backup", Hex(exe).c_str(), nullptr, g_ini);
+    } else {                                                   // set elsewhere: back to "let Windows decide"
+        std::wstring rest;
+        for (auto& tok : Split(cur, L';')) if (!tok.empty() && tok.rfind(L"GpuPreference=", 0) != 0) rest += tok + L";";
+        r = rest.empty() ? RegDeleteKeyValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str())
+                         : RegSetKeyValueW(HKEY_CURRENT_USER, kGpuPrefKey, exe.c_str(), REG_SZ, rest.c_str(), (DWORD)((rest.size() + 1) * 2));
+    }
+    if (!r && !GpuChanged(exe)) g_gpuChanged.push_back(exe);
+    if (!r) Log(L"gpu: %s %s", exe.c_str(), on ? L"set to Power saving (Intel)" : L"restored");
+    return r;
+}
+static std::vector<std::wstring> MovedToIntel() {             // apps switched here that are not on the GeForce right now
+    std::vector<std::wstring> r;
+    std::vector<wchar_t> b(32768);
+    DWORD n = GetPrivateProfileSectionW(L"gpu_backup", b.data(), (DWORD)b.size(), g_ini);
+    for (const wchar_t* p = b.data(); p < b.data() + n && *p; p += wcslen(p) + 1) {
+        std::wstring line = p; size_t eq = line.find(L'=');
+        if (eq != std::wstring::npos) r.push_back(Unhex(line.substr(0, eq)));
+    }
+    return r;
 }
 static void VramStop() {
     if (g_vq) { PdhCloseQuery(g_vq); g_vq = nullptr; g_vcProc = g_vcAdapter = nullptr; }
@@ -1675,6 +1727,7 @@ static void VramSample() {
         }
         for (auto& p : now) if (p.name.empty()) p.name = L"(ended or hidden)";
     }
+    for (auto& p : now) p.pref = p.file.empty() ? 0 : GpuPrefOf(p.file);
     for (auto& o : g_vram) if (o.icon) DestroyIcon(o.icon);
     std::sort(now.begin(), now.end(), [](const VramProc& a, const VramProc& b) { return a.mb > b.mb; });
     g_vram.swap(now);
@@ -1733,7 +1786,7 @@ static void EndVramProcess(HWND owner, int i) {
 // ======================================================================= UI: custom-drawn, themed (light / dark), scrollable windows
 // No child controls: every widget is painted here and registers a clickable region ("hot") while painting.
 enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_VRAM, WK_COUNT };
-enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL };
+enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL, A_GPUSW };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
 enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH, B_VRAM };
 enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
@@ -2542,8 +2595,25 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
       if (fw > 1) { GraphicsPath fp; RoundPath(fp, RectF(x0, y, std::max(fw, Sf(10)), Sf(10)), Sf(5)); SolidBrush fb(Rgb(0x84CC16)); g.FillPath(&fb, &fp); } }
     y += Sf(26);
     if (g_mon.GpuPowerState() == 4 && g_vram.empty()) { Txt(g, L"The GeForce is asleep: nothing is using it.", F.n, P->sub, x0, y); y += Sf(30); }
-    REAL cName = x0 + Sf(30), cPid = x0 + W * 0.46f, cMem = x0 + W * 0.56f, cBar = x0 + W * 0.68f, cEnd = right - Sf(70);
+    REAL cName = x0 + Sf(30), cPid = x0 + W * 0.36f, cMem = x0 + W * 0.45f, cBar = x0 + W * 0.55f, cEnd = right - Sf(70), cSw = cEnd - Sf(14) - Sf(170);
+    Txt(g, L"Use Intel = Windows' Power saving GPU setting for that app; it moves when the app restarts.", F.s, P->sub, x0, y, W);
+    Txt(g, L"dwm.exe draws the screen on the Intel and holds copies of the GeForce apps' windows: it shrinks as those apps move.", F.s, P->sub, x0, y + Sf(18), W);
+    y += Sf(46);
     Txt(g, L"App", F.sb, P->sub, cName, y); Txt(g, L"PID", F.sb, P->sub, cPid, y); Txt(g, L"VRAM", F.sb, P->sub, cMem, y);
+    Txt(g, L"GPU", F.sb, P->sub, cSw, y);
+    // "Use Intel" switch: Windows' per-app graphics preference (Power saving = Intel)
+    auto gpuSwitch = [&](REAL x, REAL yy, const std::wstring& exe, int pref, int arg) {
+        REAL swd = Sf(30), sh = Sf(16), sy2 = yy + (Sf(30) - sh) / 2;
+        bool on = pref == 1, hot = IsHot(w, A_GPUSW, arg);
+        GraphicsPath sp; RoundPath(sp, RectF(x, sy2, swd, sh), sh / 2);
+        SolidBrush sb(Rgb(on ? 0x38BDF8 : (hot ? P->sub : P->axis))); g.FillPath(&sb, &sp);
+        REAL kr = sh - Sf(4); SolidBrush kb(Rgb(0xFFFFFF));
+        g.FillEllipse(&kb, on ? x + swd - kr - Sf(2) : x + Sf(2), sy2 + Sf(2), kr, kr);
+        std::wstring lab = on ? L"Intel" : pref == 2 ? L"Use Intel  (set: GeForce)" : L"Use Intel";
+        if (GpuChanged(exe)) lab += L"  · restart app";
+        Txt(g, lab.c_str(), F.s, on ? 0x38BDF8 : P->sub, x + swd + Sf(8), yy + (Sf(30) - Sf(15)) / 2, cEnd - Sf(10) - (x + swd + Sf(8)));
+        AddHot(w, RcF(x - Sf(3), sy2 - Sf(4), swd + Sf(6), sh + Sf(8)), A_GPUSW, arg);
+    };
     y += Sf(22);
     Pen line(Rgb(P->line), Sf(1)); g.DrawLine(&line, x0, y - Sf(3), right, y - Sf(3));
     const REAL rh = Sf(30);
@@ -2561,8 +2631,11 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
         Txt(g, p.name.c_str(), F.n, P->ink, cName, ty, cPid - cName - Sf(10));
         swprintf(t, 160, L"%lu", p.pid); Txt(g, t, F.n, P->sub, cPid, ty);
         swprintf(t, 160, p.mb >= 1024 ? L"%.2f GB" : L"%.0f MB", p.mb >= 1024 ? p.mb / 1024 : p.mb); Txt(g, t, F.b, P->ink, cMem, ty);
-        REAL bw = (cEnd - Sf(16) - cBar) * (REAL)(p.mb / top);
+        REAL bw = (cSw - Sf(16) - cBar) * (REAL)(p.mb / top);
         GraphicsPath bp; RoundPath(bp, RectF(cBar, y + rh / 2 - Sf(4), std::max(bw, Sf(4)), Sf(8)), Sf(4)); SolidBrush bb(Rgb(0x84CC16, 200)); g.FillPath(&bb, &bp);
+        bool movable = !p.file.empty() && !CriticalProcess(p.name) && _wcsicmp(p.name.c_str(), L"dwm.exe");
+        if (movable) gpuSwitch(cSw, y, p.file, p.pref, i);
+        else Txt(g, L"stays (Windows)", F.s, P->sub, cSw, ty + Sf(1));
         if (p.pid != GetCurrentProcessId()) {
             bool crit = CriticalProcess(p.name), hot = IsHot(w, A_KILL, i);
             RectF br(cEnd, y + Sf(4), Sf(70), rh - Sf(8));
@@ -2573,6 +2646,29 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
             if (!crit) AddHot(w, RcF(br.X, br.Y, br.Width, br.Height), A_KILL, i);
         }
         y += rh;
+    }
+    // apps moved to the Intel here that aren't on the GeForce right now: switch them back from here
+    g_movedList.clear();
+    for (auto& path : MovedToIntel()) {
+        bool listed = false;
+        for (auto& p : g_vram) if (!_wcsicmp(p.file.c_str(), path.c_str())) listed = true;
+        if (!listed) g_movedList.push_back(path);
+    }
+    if (!g_movedList.empty()) {
+        y += Sf(14);
+        Txt(g, L"Moved to Intel here", F.b, P->ink, x0, y);
+        Txt(g, L"not using the GeForce right now; switch one off to put its old setting back", F.s, P->sub, x0 + Sf(150), y + Sf(1), W - Sf(150));
+        y += Sf(24);
+        g.DrawLine(&line, x0, y - Sf(3), right, y - Sf(3));
+        for (int j = 0; j < (int)g_movedList.size(); j++) {
+            const std::wstring& path = g_movedList[j];
+            const wchar_t* s = wcsrchr(path.c_str(), L'\\');
+            REAL ty = y + (rh - Sf(16)) / 2;
+            Txt(g, s ? s + 1 : path.c_str(), F.n, P->ink, cName, ty, cPid - cName - Sf(10));
+            Txt(g, path.c_str(), F.s, P->sub, cPid, ty + Sf(1), cSw - cPid - Sf(16));
+            gpuSwitch(cSw, y, path, GpuPrefOf(path), 100000 + j);
+            y += rh;
+        }
     }
     if (!icons.empty()) {
         HDC dc = g.GetHDC();
@@ -3077,6 +3173,17 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
     case A_ANCHOR: g_s.ovAnchor = a; Save(); OvRender(); break;
     case A_STOGGLE: ToggleStart(w.h, a); break;
     case A_KILL: EndVramProcess(w.h, a); break;
+    case A_GPUSW: {                    // Use Intel on / off for one app
+        std::wstring exe; int pref = 0;
+        if (a >= 100000) { int j = a - 100000; if (j < (int)g_movedList.size()) { exe = g_movedList[j]; pref = GpuPrefOf(exe); } }
+        else if (a < (int)g_vram.size()) { exe = g_vram[a].file; pref = g_vram[a].pref; }
+        if (exe.empty()) break;
+        DWORD r = SetUseIntel(exe, pref != 1);
+        if (r) { wchar_t msg[512] = L""; FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r, 0, msg, 512, nullptr);
+                 MessageBoxW(w.h, (L"Couldn't change the GPU setting:\n" + std::wstring(msg)).c_str(), L"VRAM by app — Llano Fan Sync", MB_OK | MB_ICONWARNING); }
+        for (auto& p : g_vram) if (!_wcsicmp(p.file.c_str(), exe.c_str())) p.pref = GpuPrefOf(exe);
+        break;
+    }
     }
     InvalidateAll();
 }
