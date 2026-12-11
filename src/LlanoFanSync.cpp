@@ -465,11 +465,17 @@ typedef int (*nvmlNameFn)(void*, char*, unsigned);
 struct NvUtil { unsigned gpu, mem; };
 typedef int (*nvmlUtilFn)(void*, NvUtil*);
 
+// the GeForce as Windows sees it (found with DXGI in the VRAM section below)
+static wchar_t g_gfLuid[48] = L"";          // e.g. "luid_0x00000000_0x00018e27"
+static std::wstring g_gfName;
+static double g_gfTotalMB = 0, g_gfUsedMB = -1;
+static bool FindGeForce();
 struct Monitor {
     bool inited = false;
     PDH_HQUERY qCpu = nullptr, qPow = nullptr, qTz = nullptr, qDisk = nullptr;
     PDH_HCOUNTER cUtil = nullptr, cPerf = nullptr, cFreq = nullptr, cPkg = nullptr, cCores = nullptr, cIgpu = nullptr, cTz = nullptr;
     PDH_HCOUNTER cIdle = nullptr, cRd = nullptr, cWr = nullptr;
+    PDH_HQUERY qVram = nullptr; PDH_HCOUNTER cVram = nullptr;   // GeForce dedicated memory (Windows' counter, = Task Manager)
     std::vector<int> cls;      // efficiency class by logical processor (group 0)
     int maxCls = 0; bool hybrid = false;
     HMODULE nv = nullptr; void* dev = nullptr; bool nvInit = false;
@@ -639,7 +645,7 @@ struct Monitor {
         // NVIDIA GPU (never woken up)
         if (f & M_GPU) {
             gpuState = GpuPowerState();
-            if (gpuState == 4) { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; vramGB = vramPct = 0; vramT = -1000; }   // asleep: no VRAM in use
+            if (gpuState == 4) { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; vramT = -1000; }   // asleep
             else if (NvUp()) {
                 unsigned v = 0; NvUtil u = {};
                 gpuT = (nTemp && nTemp(dev, 0, &v) == 0) ? (int)v : -1;
@@ -647,9 +653,8 @@ struct Monitor {
                 gpuMem = (nClock && nClock(dev, 2, &v) == 0) ? (int)v : -1;
                 gpuW = (nPower && nPower(dev, &v) == 0) ? v / 1000.0 : -1;
                 gpuUse = (nUtil && nUtil(dev, &u) == 0) ? (int)u.gpu : -1;
-                NvMem m = {};
-                if (nMem && nMem(dev, &m) == 0 && m.total) { vramTotal = m.total / 1073741824.0; vramGB = m.used / 1073741824.0; vramPct = 100.0 * m.used / m.total; }
-                else vramGB = vramPct = -1;
+                NvMem m = {};                  // the card's full size (12.0 GB, as Task Manager shows), not Windows' 11.7 GB without the reserved part
+                if (nMem && nMem(dev, &m) == 0 && m.total) g_gfTotalMB = m.total / 1048576.0;
                 vramT = -1000;                 // VRAM temperature: NVML_FI_DEV_MEMORY_TEMP (82); many GeForce cards don't report it
                 if (nFields && (!vramTempTried || g_vramTempOk)) {
                     NvField fv = {}; fv.fieldId = 82;
@@ -658,7 +663,21 @@ struct Monitor {
                     vramTempTried = true;
                 }
             }
-        } else { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; gpuState = 0; vramGB = vramPct = -1; vramT = -1000; }
+        } else { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; gpuState = 0; vramT = -1000; }
+        // GeForce memory in use: Windows' dedicated-usage counter for the GeForce adapter (what Task Manager and the
+        // VRAM by app window show). NVML's "used" also counts memory the driver reserves, ~0.3 GB more.
+        if ((f & M_GPU) && FindGeForce()) {
+            if (!qVram) { OpenQ(qVram, { { L"\\GPU Adapter Memory(*)\\Dedicated Usage", &cVram } }); vramGB = vramPct = -1; }
+            if (qVram && PdhCollectQueryData(qVram) == ERROR_SUCCESS) {
+                std::vector<BYTE> bv; PDH_FMT_COUNTERVALUE_ITEM_W* iv = nullptr; DWORD nv2 = 0; double mb = -1;
+                if (Arr(cVram, bv, iv, nv2))
+                    for (DWORD i = 0; i < nv2; i++) {
+                        std::wstring inst = iv[i].szName; for (auto& c : inst) c = towlower(c);
+                        if (inst.find(g_gfLuid) != std::wstring::npos) mb = std::max(0.0, mb) + iv[i].FmtValue.doubleValue / 1048576.0;
+                    }
+                if (mb >= 0 && g_gfTotalMB > 0) { vramGB = mb / 1024; vramTotal = g_gfTotalMB / 1024; vramPct = 100.0 * mb / g_gfTotalMB; }
+            }
+        } else { CloseQ(qVram); vramGB = vramPct = -1; }
         // memory (one system call)
         if (f & M_RAM) {
             MEMORYSTATUSEX ms = { sizeof ms };
@@ -1601,9 +1620,6 @@ struct VramProc { DWORD pid = 0; double mb = 0; std::wstring name, file; HICON i
 static std::vector<VramProc> g_vram;
 static PDH_HQUERY g_vq = nullptr;
 static PDH_HCOUNTER g_vcProc = nullptr, g_vcAdapter = nullptr;
-static wchar_t g_gfLuid[48] = L"";          // e.g. "luid_0x00000000_0x00018e27"
-static std::wstring g_gfName;
-static double g_gfTotalMB = 0, g_gfUsedMB = -1;
 static bool FindGeForce() {
     if (g_gfLuid[0]) return true;
     IDXGIFactory1* f = nullptr;
