@@ -2647,25 +2647,25 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
         }
         y += rh;
     }
-    // apps moved to the Intel here that aren't on the GeForce right now: switch them back from here
-    g_movedList.clear();
-    for (auto& path : MovedToIntel()) {
-        bool listed = false;
-        for (auto& p : g_vram) if (!_wcsicmp(p.file.c_str(), path.c_str())) listed = true;
-        if (!listed) g_movedList.push_back(path);
-    }
+    // every app switched to the Intel here (whether or not it is still on the GeForce): switch it back from here
+    g_movedList = MovedToIntel();
     if (!g_movedList.empty()) {
         y += Sf(14);
-        Txt(g, L"Moved to Intel here", F.b, P->ink, x0, y);
-        Txt(g, L"not using the GeForce right now; switch one off to put its old setting back", F.s, P->sub, x0 + Sf(150), y + Sf(1), W - Sf(150));
+        Txt(g, L"Switched to Intel here", F.b, P->ink, x0, y);
+        Txt(g, L"switch one off to put its old setting back (if it misbehaves, or didn't move)", F.s, P->sub, x0 + Sf(170), y + Sf(1), W - Sf(170));
         y += Sf(24);
         g.DrawLine(&line, x0, y - Sf(3), right, y - Sf(3));
         for (int j = 0; j < (int)g_movedList.size(); j++) {
             const std::wstring& path = g_movedList[j];
             const wchar_t* s = wcsrchr(path.c_str(), L'\\');
+            double onGeForce = -1;
+            for (auto& p : g_vram) if (!_wcsicmp(p.file.c_str(), path.c_str())) onGeForce = std::max(0.0, onGeForce) + p.mb;
             REAL ty = y + (rh - Sf(16)) / 2;
             Txt(g, s ? s + 1 : path.c_str(), F.n, P->ink, cName, ty, cPid - cName - Sf(10));
-            Txt(g, path.c_str(), F.s, P->sub, cPid, ty + Sf(1), cSw - cPid - Sf(16));
+            wchar_t st[96];
+            if (onGeForce >= 0) swprintf(st, 96, L"still on the GeForce (%.0f MB): restart it, or sign out and in", onGeForce);
+            else wcscpy(st, L"not on the GeForce now");
+            Txt(g, st, F.s, onGeForce >= 0 ? 0xF59E0B : 0x22C55E, cPid, ty + Sf(1), cSw - cPid - Sf(16));
             gpuSwitch(cSw, y, path, GpuPrefOf(path), 100000 + j);
             y += rh;
         }
