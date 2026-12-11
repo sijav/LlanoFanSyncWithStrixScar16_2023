@@ -3008,7 +3008,7 @@ static void ShowMenu(POINT pt) {
     case MENU_OVSET: OpenWin(WK_OVSET); break;
     case MENU_STARTUP: OpenWin(WK_STARTUP); break;
     case MENU_VRAM: OpenWin(WK_VRAM); break;
-    case MENU_EXIT: DestroyWindow(g_w[WK_MAIN].h); break;
+    case MENU_EXIT: Log(L"stopping: Exit chosen from the tray menu"); DestroyWindow(g_w[WK_MAIN].h); break;
     }
     InvalidateAll();
 }
@@ -3201,6 +3201,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
         return 0;
     }
     case WM_CLOSE: if (isMain) HideUi(); else DestroyWindow(h); return 0;
+    case WM_ENDSESSION:
+        if (isMain && wp) Log(L"stopping: Windows is %s", (l & ENDSESSION_LOGOFF) ? L"signing out" : L"shutting down / restarting");
+        return 0;
     case WM_DESTROY:
         if (isMain) {
             for (int k = 1; k < WK_COUNT; k++) if (g_w[k].h) DestroyWindow(g_w[k].h);
@@ -3243,6 +3246,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* e) -> LONG {     // a crash leaves its reason in the log
+        HMODULE mod = nullptr; wchar_t name[MAX_PATH] = L"?";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)e->ExceptionRecord->ExceptionAddress, &mod)) GetModuleFileNameW(mod, name, MAX_PATH);
+        const wchar_t* s = wcsrchr(name, L'\\');
+        Log(L"CRASH: exception 0x%08lX at %s+0x%llX", e->ExceptionRecord->ExceptionCode, s ? s + 1 : name,
+            (unsigned long long)((BYTE*)e->ExceptionRecord->ExceptionAddress - (BYTE*)mod));
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);      // shortcuts, Task Scheduler (Startup apps window)
 
     GetModuleFileNameW(nullptr, g_exe, MAX_PATH);
