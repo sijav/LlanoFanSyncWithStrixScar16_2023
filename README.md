@@ -26,6 +26,18 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
 - **VRAM by app:** a window listing every app's dedicated memory on the GeForce (not the Intel iGPU), biggest first,
   with an **End** button per app (confirms first; asks for admin approval via UAC only if that app runs elevated;
   Windows-critical processes are refused). Its counters are read only while the window is open.
+- **Use Intel switch (per app):** sets Windows' per-app graphics preference to Power saving (Intel) *and* NVIDIA's
+  per-program profile values ("Enable application for Optimus" and "Optimus flags", the ones NVIDIA Control Panel's
+  Preferred graphics processor uses) to Integrated, through NVIDIA's own NvAPI driver-settings interface.
+  - How every value was before is recorded first. Switching off puts back exactly that: NVIDIA's own values via NVIDIA's
+    reset-to-default call, your own values as they were, values that weren't there are removed again. Then it re-reads
+    everything, compares it with a snapshot of the whole profile, and shows and logs anything that differs.
+  - A program is never moved out of the NVIDIA profile it is in (NVIDIA's built-in entries can't be put back exactly).
+    When that profile covers other programs too, it names them and asks first (Windows only / both / nothing).
+    A profile of its own (`LlanoFanSync - <exe>`) is created only for programs NVIDIA has no entry for, and deleted again.
+  - Several switched apps can share one profile: it goes back only when the last of them is switched off.
+  - The **(i)** next to each switch shows exactly what was changed (or would be) and what switching it the other way does.
+  - Admin approval (UAC) is asked only if NVIDIA's driver refuses the change without it.
 - **Bigger windows:** the corner icon on each curve and on the chart opens it in its own resizable window.
 - **Overlay:** always-on-top readout over games. Numbers, a chart, or both; its own sensor list and time range;
   background on/off, colour and opacity; text colour, size and outline; overall opacity; 9 anchor positions or drag it

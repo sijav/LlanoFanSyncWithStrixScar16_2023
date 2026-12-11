@@ -1688,6 +1688,411 @@ static std::vector<std::wstring> MovedToIntel() {             // apps switched h
     }
     return r;
 }
+// ---- NVIDIA side of "Use Intel": the driver's per-program profile (what NVIDIA Control Panel > Manage 3D settings >
+//   Program settings > Preferred graphics processor writes). Its two Optimus values are set to Integrated (0) in the profile
+//   the program already belongs to; a profile of its own is made only when NVIDIA has none for it. The program is never
+//   moved out of a profile: a built-in entry can't be put back exactly once removed (tested), and its hidden NVIDIA values
+//   can't be copied. How each value was before is kept in [nv_backup], plus a snapshot of the whole profile in [nv_snap],
+//   so switching off puts back exactly that, then re-reads and reports anything that is not as it was.
+//   Value names and IDs are from NVIDIA's NvApiDriverSettings.h / nvapi_interface.h (github.com/NVIDIA/nvapi).
+namespace nv {
+typedef unsigned short U16; typedef unsigned U32; typedef U16 UStr[2048];
+struct Setting { U32 version; UStr name; U32 id, type, location, isCurrentPredefined, isPredefinedValid;
+                 union { U32 u32; BYTE pad[4100]; } predef; union { U32 u32; BYTE pad[4100]; } cur; };
+struct App4 { U32 version, isPredefined; UStr appName, friendlyName, launcher, fileInFolder; U32 bits; UStr commandLine; };
+struct Profile1 { U32 version; UStr name; U32 gpuSupport, isPredefined, numApps, numSettings; };
+static const U32 kSetVer = sizeof(Setting) | (1 << 16), kAppVer = sizeof(App4) | (4 << 16), kProfVer = sizeof(Profile1) | (1 << 16);
+static const U32 kIds[2] = { 0x10F9DC80, 0x10F9DC81 };          // SHIM_MCCOMPAT_ID, SHIM_RENDERING_MODE_ID
+static const wchar_t* kIdName[2] = { L"Optimus flags", L"Enable application for Optimus" };
+static const wchar_t* kMine = L"LlanoFanSync - ";
+static int (*Init)(); static int (*CreateSession)(void**); static int (*DestroySession)(void*); static int (*Load)(void*); static int (*SaveDb)(void*);
+static int (*FindApp)(void*, U16*, void**, App4*); static int (*GetSetting)(void*, void*, U32, Setting*); static int (*SetSetting)(void*, void*, Setting*);
+static int (*CreateProfile)(void*, Profile1*, void**); static int (*CreateApp)(void*, void*, App4*); static int (*DeleteProfile)(void*, void*);
+static int (*FindProfile)(void*, U16*, void**); static int (*GetProfileInfo)(void*, void*, Profile1*); static int (*DeleteAppEx)(void*, void*, App4*);
+static int (*EnumSettings)(void*, void*, U32, U32*, Setting*); static int (*EnumApps)(void*, void*, U32, U32*, App4*);
+static int (*RestoreDefault)(void*, void*, U32); static int (*DeleteSetting)(void*, void*, U32);
+static bool Ready() {
+    static int st = -1;
+    if (st < 0) {
+        st = 0;
+        HMODULE h = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto qi = h ? (void* (*)(unsigned))GetProcAddress(h, "nvapi_QueryInterface") : nullptr;
+        if (!qi) return false;
+        auto F = [&](auto& fp, unsigned id) { fp = (std::remove_reference_t<decltype(fp)>)qi(id); return fp != nullptr; };
+        bool ok = F(Init, 0x0150E828) & F(CreateSession, 0x0694D52E) & F(DestroySession, 0xDAD9CFF8) & F(Load, 0x375DBD6B) &
+                  F(SaveDb, 0xFCBC7E14) & F(FindApp, 0xEEE566B2) & F(GetSetting, 0x73BF8338) & F(SetSetting, 0x577DD202) &
+                  F(CreateProfile, 0xCC176068) & F(CreateApp, 0x4347A9DE) & F(DeleteProfile, 0x17093206) & F(FindProfile, 0x7E4A9A0B) &
+                  F(GetProfileInfo, 0x61CD6FD6) & F(DeleteAppEx, 0xC5EA85A1) & F(EnumSettings, 0xAE3039DA) & F(EnumApps, 0x7FA2173A) &
+                  F(RestoreDefault, 0x53F0381E) & F(DeleteSetting, 0xE4A26362);
+        st = ok && Init() == 0 ? 1 : 0;
+    }
+    return st == 1;
+}
+struct Sess {
+    void* s = nullptr; int err = 0;
+    Sess() { if (!Ready()) { err = -1; return; } err = CreateSession(&s); if (!err) err = Load(s); }
+    ~Sess() { if (s) DestroySession(s); }
+};
+static void Put(UStr s, const std::wstring& w) { memset(s, 0, sizeof(UStr)); for (size_t i = 0; i < w.size() && i < 2047; i++) s[i] = w[i]; }
+static std::wstring W(const UStr s) { return std::wstring((const wchar_t*)s); }
+static std::wstring ExeOf(const std::wstring& path) { const wchar_t* s = wcsrchr(path.c_str(), L'\\'); return s ? s + 1 : path; }
+static std::wstring Err(int e) {
+    switch (e) {
+    case -1: return L"NVIDIA's driver interface (nvapi64.dll) isn't available";
+    case -137: return L"NVIDIA needs administrator rights for this";
+    case -163: return L"the NVIDIA profile wasn't found";
+    case -166: return L"the program isn't in any NVIDIA profile";
+    case -167: return L"the program is already in another NVIDIA profile";
+    }
+    return L"NVIDIA error " + std::to_wstring(e);
+}
+struct Val { wchar_t st = L'a'; U32 v = 0; };                     // st: a = not in the profile, n = NVIDIA's own value, u = set by a user or an app
+static bool operator==(const Val& a, const Val& b) { return a.st == b.st && (a.st == L'a' || a.v == b.v); }
+static Val ReadVal(void* s, void* p, U32 id) {
+    Setting x = {}; x.version = kSetVer;
+    if (GetSetting(s, p, id, &x) || x.location != 0) return {};
+    return { x.isCurrentPredefined ? L'n' : L'u', x.cur.u32 };
+}
+static std::wstring ValName(U32 v) {
+    wchar_t b[48]; swprintf(b, 48, L"0x%X", v);
+    return std::wstring(b) + (v == 0 ? L" Integrated" : v == 1 ? L" High-performance NVIDIA" : v == 0x10 ? L" Auto-select" : L"");
+}
+static std::wstring Desc(const Val& v) {
+    if (v.st == L'a') return L"not set in the profile (driver default)";
+    return ValName(v.v) + (v.st == L'n' ? L" (NVIDIA's own value)" : L" (set by you or an app)");
+}
+static std::wstring EncVal(const Val& v) { wchar_t b[24]; swprintf(b, 24, L"%c%X", v.st, v.v); return b; }
+static Val DecVal(const std::wstring& s) { Val v; if (!s.empty()) { v.st = s[0]; v.v = wcstoul(s.c_str() + 1, nullptr, 16); } return v; }
+static std::wstring ProfileName(void* s, void* p) { Profile1 pi = {}; pi.version = kProfVer; GetProfileInfo(s, p, &pi); return W(pi.name); }
+static std::vector<std::wstring> AppsIn(void* s, void* p) {
+    Profile1 pi = {}; pi.version = kProfVer; std::vector<std::wstring> r;
+    if (GetProfileInfo(s, p, &pi)) return r;
+    std::vector<App4> a(pi.numApps + 4); for (auto& x : a) x.version = kAppVer;
+    U32 n = (U32)a.size();
+    if (!EnumApps(s, p, 0, &n, a.data())) for (U32 i = 0; i < n; i++) r.push_back(W(a[i].appName) + (a[i].isPredefined ? L"" : L" (user)"));
+    std::sort(r.begin(), r.end());
+    return r;
+}
+// the whole profile as tokens: "app:<name>" and "set:<id>=<value> <owner>" (non-number values as a hash), sorted
+static std::vector<std::wstring> Snap(void* s, void* p) {
+    std::vector<std::wstring> r;
+    for (auto& a : AppsIn(s, p)) r.push_back(L"app:" + a);
+    Profile1 pi = {}; pi.version = kProfVer;
+    if (GetProfileInfo(s, p, &pi)) return r;
+    std::vector<Setting> v(pi.numSettings + 8); for (auto& x : v) x.version = kSetVer;
+    U32 n = (U32)v.size();
+    if (!EnumSettings(s, p, 0, &n, v.data()))
+        for (U32 i = 0; i < n; i++) {
+            if (v[i].location != 0) continue;
+            wchar_t b[96];
+            if (v[i].type == 0) swprintf(b, 96, L"set:0x%08X=0x%X %s", v[i].id, v[i].cur.u32, v[i].isCurrentPredefined ? L"NVIDIA" : L"user");
+            else { U32 hsh = 2166136261u; for (BYTE c : v[i].cur.pad) hsh = (hsh ^ c) * 16777619u;
+                   swprintf(b, 96, L"set:0x%08X=#%08X %s", v[i].id, hsh, v[i].isCurrentPredefined ? L"NVIDIA" : L"user"); }
+            r.push_back(b);
+        }
+    std::sort(r.begin(), r.end());
+    return r;
+}
+static std::wstring Join(const std::vector<std::wstring>& v, const wchar_t* sep) { std::wstring r; for (auto& x : v) { if (!r.empty()) r += sep; r += x; } return r; }
+// what differs between two snapshots, one line per item ("before → now")
+static std::vector<std::wstring> SnapDiff(const std::vector<std::wstring>& was, const std::vector<std::wstring>& now) {
+    auto key = [](const std::wstring& t) { size_t e = t.find(L'='); return t.rfind(L"set:", 0) == 0 && e != std::wstring::npos ? t.substr(0, e) : t; };
+    std::vector<std::wstring> r;
+    for (auto& a : was) {
+        if (std::find(now.begin(), now.end(), a) != now.end()) continue;
+        const std::wstring* m = nullptr; for (auto& b : now) if (key(b) == key(a)) m = &b;
+        r.push_back(a.substr(4) + L"  →  " + (m ? m->substr(m->find(L'=') + 1) : std::wstring(L"gone")));
+    }
+    for (auto& b : now) {
+        if (std::find(was.begin(), was.end(), b) != was.end()) continue;
+        bool paired = false; for (auto& a : was) if (key(a) == key(b)) paired = true;
+        if (!paired) r.push_back(L"(not there before)  →  " + b.substr(4));
+    }
+    return r;
+}
+// One backup per NVIDIA profile (a profile can hold several programs, and two switched apps can share one):
+// [nv_backup] <hex profile name> = c|e ; <before value 1> ; <before value 2> ; <changed mask> ; <hex: switched app paths, \n>
+//   c = the profile was created here (deleted again on restore), e = it was NVIDIA's / yours already.
+//   The values go back only when the last switched app that relies on the profile is switched off.
+struct Backup { bool ok = false, created = false; std::wstring profile; Val before[2]; int changed = 0;
+                std::vector<std::wstring> users, snap; };
+static bool HasUser(const Backup& b, const std::wstring& path) { for (auto& u : b.users) if (!_wcsicmp(u.c_str(), path.c_str())) return true; return false; }
+static Backup ReadBackupOf(const std::wstring& profile) {
+    Backup b; std::vector<wchar_t> v(65536);
+    GetPrivateProfileStringW(L"nv_backup", Hex(profile).c_str(), L"", v.data(), (DWORD)v.size(), g_ini);
+    auto f = Split(v.data(), L';');
+    if (f.size() < 5) return b;
+    b.ok = true; b.profile = profile; b.created = f[0] == L"c"; b.before[0] = DecVal(f[1]); b.before[1] = DecVal(f[2]); b.changed = _wtoi(f[3].c_str());
+    for (auto& u : Split(Unhex(f[4]), L'\n')) if (!u.empty()) b.users.push_back(u);
+    GetPrivateProfileStringW(L"nv_snap", Hex(profile).c_str(), L"", v.data(), (DWORD)v.size(), g_ini);
+    for (auto& t : Split(Unhex(v.data()), L'\n')) if (!t.empty()) b.snap.push_back(t);
+    return b;
+}
+static Backup BackupFor(const std::wstring& path) {          // the profile backup this switched app relies on
+    std::vector<wchar_t> s(65536);
+    DWORD n = GetPrivateProfileSectionW(L"nv_backup", s.data(), (DWORD)s.size(), g_ini);
+    for (const wchar_t* q = s.data(); q < s.data() + n && *q; q += wcslen(q) + 1) {
+        std::wstring line = q; size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        Backup b = ReadBackupOf(Unhex(line.substr(0, eq)));
+        if (b.ok && HasUser(b, path)) return b;
+    }
+    return {};
+}
+static void WriteBackup(const Backup& b) {
+    std::wstring v = std::wstring(b.created ? L"c" : L"e") + L";" + EncVal(b.before[0]) + L";" + EncVal(b.before[1]) + L";" +
+                     std::to_wstring(b.changed) + L";" + Hex(Join(b.users, L"\n"));
+    WritePrivateProfileStringW(L"nv_backup", Hex(b.profile).c_str(), v.c_str(), g_ini);
+    WritePrivateProfileStringW(L"nv_snap", Hex(b.profile).c_str(), b.snap.empty() ? nullptr : Hex(Join(b.snap, L"\n")).c_str(), g_ini);
+}
+static void DropBackup(const std::wstring& profile) {
+    WritePrivateProfileStringW(L"nv_backup", Hex(profile).c_str(), nullptr, g_ini);
+    WritePrivateProfileStringW(L"nv_snap", Hex(profile).c_str(), nullptr, g_ini);
+}
+static std::wstring Names(const std::vector<std::wstring>& paths) {     // exe names; full paths when two share a name
+    std::vector<std::wstring> r;
+    for (auto& p : paths) {
+        int same = 0; for (auto& q : paths) if (!_wcsicmp(ExeOf(q).c_str(), ExeOf(p).c_str())) same++;
+        r.push_back(same > 1 ? p : ExeOf(p));
+    }
+    return Join(r, L", ");
+}
+// What switching on would touch, for the question and the (i) tip. Read only.
+struct Plan { int err = 0; bool found = false; std::wstring profile; std::vector<std::wstring> others; Val now[2]; };
+static Plan Look(const std::wstring& path) {
+    Plan pl; Sess S; if (S.err) { pl.err = S.err; return pl; }
+    std::wstring exe = ExeOf(path);
+    UStr n; Put(n, exe); void* p = nullptr; App4 a = {}; a.version = kAppVer;
+    int r = FindApp(S.s, n, &p, &a);
+    if (r == -166) return pl;
+    if (r) { pl.err = r; return pl; }
+    pl.found = true; pl.profile = ProfileName(S.s, p);
+    for (auto& x : AppsIn(S.s, p)) { std::wstring bare = x.substr(0, x.find(L" (user)")); if (_wcsicmp(bare.c_str(), exe.c_str())) pl.others.push_back(bare); }
+    for (int i = 0; i < 2; i++) pl.now[i] = ReadVal(S.s, p, kIds[i]);
+    return pl;
+}
+// Switch on: record, then set both values to Integrated (only those not already Integrated). 0 = done.
+static int SetIntel(const std::wstring& path, std::wstring& done) {
+    Sess S; if (S.err) return S.err;
+    std::wstring exe = ExeOf(path);
+    UStr n; Put(n, exe); void* p = nullptr; App4 a = {}; a.version = kAppVer;
+    int r = FindApp(S.s, n, &p, &a);
+    bool make = r == -166;
+    if (make) {                                                // NVIDIA has no entry for it: a profile of its own
+        Profile1 np = {}; np.version = kProfVer; Put(np.name, kMine + exe);
+        UStr pn; Put(pn, kMine + exe);
+        if (FindProfile(S.s, pn, &p)) { if ((r = CreateProfile(S.s, &np, &p))) return r; }
+        App4 na = {}; na.version = kAppVer; Put(na.appName, exe);
+        if ((r = CreateApp(S.s, p, &na))) return r;
+    } else if (r) return r;
+    std::wstring prof = ProfileName(S.s, p);
+    Backup b = ReadBackupOf(prof);
+    if (b.ok) {                                                // already switched here for another app in this profile
+        std::wstring others = Names(b.users);
+        bool again = false;
+        for (int i = 0; i < 2; i++)                             // make sure ours are still Integrated
+            if (((b.changed >> i) & 1) && !(ReadVal(S.s, p, kIds[i]) == Val{ L'u', 0 })) {
+                Setting st = {}; st.version = kSetVer; st.id = kIds[i]; st.type = 0; st.cur.u32 = 0;
+                if ((r = SetSetting(S.s, p, &st))) return r;
+                again = true;
+            }
+        if (again && (r = SaveDb(S.s))) return r;
+        if (!HasUser(b, path)) b.users.push_back(path);
+        WriteBackup(b);
+        done = L"NVIDIA profile \"" + prof + L"\" is already on Integrated (switched here for " + others + L")";
+        Log(L"nvidia: %s on: %s", exe.c_str(), done.c_str());
+        return 0;
+    }
+    b = {}; b.ok = true; b.profile = prof; b.users.push_back(path);
+    b.created = make || prof.rfind(kMine, 0) == 0;
+    if (!b.created) b.snap = Snap(S.s, p);
+    for (int i = 0; i < 2; i++) {
+        b.before[i] = b.created ? Val{} : ReadVal(S.s, p, kIds[i]);
+        if (b.before[i].st != L'a' && b.before[i].v == 0) continue;     // already Integrated: left as it is
+        Setting st = {}; st.version = kSetVer; st.id = kIds[i]; st.type = 0; st.cur.u32 = 0;
+        if ((r = SetSetting(S.s, p, &st))) return r;
+        b.changed |= 1 << i;
+    }
+    if ((r = SaveDb(S.s))) return r;
+    WriteBackup(b);
+    done = b.created ? L"NVIDIA profile \"" + b.profile + L"\" created with Integrated" : L"NVIDIA profile \"" + b.profile + L"\":";
+    if (!b.created) for (int i = 0; i < 2; i++)
+        done += std::wstring(L"  ") + kIdName[i] + L" " + Desc(b.before[i]) + ((b.changed >> i) & 1 ? L" → 0x0 Integrated" : L" (left as it is)");
+    Log(L"nvidia: %s on: %s", exe.c_str(), done.c_str());
+    if (!b.snap.empty()) Log(L"nvidia: %s profile before: %s", exe.c_str(), Join(b.snap, L", ").c_str());
+    return 0;
+}
+// Switch off: put back exactly what the backup says, then check. problems = what is not as it was (empty = exact).
+static int Restore(const std::wstring& path, std::wstring& done, std::vector<std::wstring>& problems) {
+    Backup b = BackupFor(path);
+    if (!b.ok) return 0;
+    std::wstring exe = ExeOf(path);
+    std::vector<std::wstring> rest;
+    for (auto& u : b.users) if (_wcsicmp(u.c_str(), path.c_str())) rest.push_back(u);
+    if (!rest.empty()) {                                       // others still rely on this profile: it stays as it is for now
+        b.users = rest; WriteBackup(b);
+        done = L"NVIDIA profile \"" + b.profile + L"\" stays on Integrated while " + Names(rest) +
+               L" is switched here; it goes back to how it was when the last of them is switched off";
+        Log(L"nvidia: %s off: %s", exe.c_str(), done.c_str());
+        return 0;
+    }
+    Sess S; if (S.err) return S.err;
+    UStr pn; Put(pn, b.profile); void* p = nullptr; int r;
+    if (FindProfile(S.s, pn, &p)) {
+        if (b.created) done = L"NVIDIA profile \"" + b.profile + L"\" was already gone";
+        else problems.push_back(L"NVIDIA profile \"" + b.profile + L"\" no longer exists (a driver update?), so there was nothing to put back");
+        DropBackup(b.profile);
+        return 0;
+    }
+    if (b.created) {
+        std::vector<std::wstring> apps = AppsIn(S.s, p), others;
+        for (auto& x : apps) if (_wcsicmp(x.substr(0, x.find(L" (user)")).c_str(), exe.c_str())) others.push_back(x);
+        if (others.empty()) { if ((r = DeleteProfile(S.s, p))) return r; done = L"NVIDIA profile \"" + b.profile + L"\" deleted"; }
+        else {                                                  // someone added programs to it: keep those, take out ours
+            App4 a = {}; a.version = kAppVer; UStr n; Put(n, exe); void* q = nullptr;
+            if (!FindApp(S.s, n, &q, &a) && q == p && (r = DeleteAppEx(S.s, p, &a))) return r;
+            for (int i = 0; i < 2; i++) DeleteSetting(S.s, p, kIds[i]);
+            problems.push_back(L"NVIDIA profile \"" + b.profile + L"\" also holds " + Join(others, L", ") + L" (added after switching): kept it, removed only " + exe + L" and the Integrated values");
+            done = L"NVIDIA: " + exe + L" removed from \"" + b.profile + L"\"";
+        }
+    } else {
+        UStr n; Put(n, exe); void* q = nullptr; App4 a = {}; a.version = kAppVer;
+        if (FindApp(S.s, n, &q, &a) || q != p)
+            problems.push_back(exe + L" is no longer in NVIDIA profile \"" + b.profile + L"\" (now: " + (q ? L"\"" + ProfileName(S.s, q) + L"\"" : std::wstring(L"none")) + L"); its values there are put back anyway");
+        done = L"NVIDIA profile \"" + b.profile + L"\":";
+        for (int i = 0; i < 2; i++) {
+            if (!((b.changed >> i) & 1)) continue;
+            Val now = ReadVal(S.s, p, kIds[i]);
+            if (!(now == Val{ L'u', 0 }))
+                problems.push_back(std::wstring(kIdName[i]) + L" was changed after switching: set here to 0x0 Integrated, found " + Desc(now) + L"; putting back " + Desc(b.before[i]));
+            Val w = b.before[i];
+            if (w.st == L'u') { Setting st = {}; st.version = kSetVer; st.id = kIds[i]; st.type = 0; st.cur.u32 = w.v; if ((r = SetSetting(S.s, p, &st))) return r; }
+            else {
+                r = RestoreDefault(S.s, p, kIds[i]);
+                if (w.st == L'a' && ReadVal(S.s, p, kIds[i]).st != L'a') r = DeleteSetting(S.s, p, kIds[i]);
+                if (r && r != -160) return r;
+            }
+            done += std::wstring(L"  ") + kIdName[i] + L" back to " + Desc(w);
+        }
+    }
+    if ((r = SaveDb(S.s))) return r;
+    // check, in a fresh read of the driver's database
+    Sess C; void* p2 = nullptr;
+    if (!C.err && !b.created && !FindProfile(C.s, pn, &p2)) {
+        for (int i = 0; i < 2; i++) {
+            Val now = ReadVal(C.s, p2, kIds[i]);
+            if (!(now == b.before[i])) problems.push_back(std::wstring(L"couldn't put back exactly: ") + kIdName[i] + L" should be " + Desc(b.before[i]) + L", is " + Desc(now));
+        }
+        for (auto& d : SnapDiff(b.snap, Snap(C.s, p2))) problems.push_back(L"profile \"" + b.profile + L"\" differs from before switching: " + d);
+    } else if (!C.err && b.created) {
+        UStr n; Put(n, exe); void* q = nullptr; App4 a = {}; a.version = kAppVer;
+        if (!FindApp(C.s, n, &q, &a) && ProfileName(C.s, q).rfind(kMine, 0) == 0) problems.push_back(exe + L" is still in \"" + ProfileName(C.s, q) + L"\"");
+    }
+    DropBackup(b.profile);
+    Log(L"nvidia: %s off: %s", exe.c_str(), done.c_str());
+    for (auto& x : problems) Log(L"nvidia: %s restore problem: %s", exe.c_str(), x.c_str());
+    return 0;
+}
+} // namespace nv
+
+// Windows side, on switch-off: was it still what Use Intel had set? (to report changes made meanwhile)
+static std::wstring WinExpected(const std::wstring& exe) {
+    wchar_t bk[2048] = L""; GetPrivateProfileStringW(L"gpu_backup", Hex(exe).c_str(), L"", bk, 2048, g_ini);
+    std::wstring b = bk, old = (b.size() > 1 && b[0] == L'v') ? Unhex(b.substr(1)) : L"", rest;
+    for (auto& tok : Split(old, L';')) if (!tok.empty() && tok.rfind(L"GpuPreference=", 0) != 0) rest += tok + L";";
+    return L"GpuPreference=1;" + rest;
+}
+static std::wstring WinBackupDesc(const std::wstring& exe) {
+    wchar_t bk[2048] = L""; GetPrivateProfileStringW(L"gpu_backup", Hex(exe).c_str(), L"", bk, 2048, g_ini);
+    std::wstring b = bk;
+    if (b.empty()) return L"";
+    if (b == L"none") return L"no setting (Let Windows decide)";
+    return L"\"" + Unhex(b.substr(1)) + L"\"";
+}
+// One switch: Windows' setting and NVIDIA's profile values together. Run in this process, or elevated via "/gpu-set".
+//   Result text for the user goes to [gpu_report] (read and cleared by the window).
+static DWORD GpuSwitchApply(const std::wstring& exe, bool on, bool withNv) {
+    std::wstring rep, done;
+    DWORD r = 0;
+    if (on) {
+        r = SetUseIntel(exe, true);
+        if (!r && withNv) { int e = nv::SetIntel(exe, done); if (e == -137) return ERROR_ELEVATION_REQUIRED; if (e) rep = L"Windows' setting is set, but NVIDIA's wasn't: " + nv::Err(e) + L"."; }
+    } else {
+        std::wstring cur; bool had = ReadGpuPref(exe, cur), backed = !WinBackupDesc(exe).empty();
+        std::vector<std::wstring> probs;
+        int e = nv::Restore(exe, done, probs);
+        if (e == -137) return ERROR_ELEVATION_REQUIRED;
+        if (e) rep = L"NVIDIA's values couldn't be put back: " + nv::Err(e) + L". Nothing on the NVIDIA side was changed; try again.\n";
+        if (backed && (!had || cur != WinExpected(exe)))
+            probs.insert(probs.begin(), L"Windows' setting was changed after switching: set here to \"" + WinExpected(exe) + L"\", found " +
+                                        (had ? L"\"" + cur + L"\"" : std::wstring(L"nothing")) + L"; putting back " + WinBackupDesc(exe));
+        if (!e) r = SetUseIntel(exe, false);
+        if (!probs.empty()) rep += L"Not everything is exactly as before (also in LlanoFanSync.log):\n• " + nv::Join(probs, L"\n• ");
+        if (!done.empty() && done.find(L"stays on Integrated") != std::wstring::npos) rep += (rep.empty() ? L"" : L"\n\n") + done + L".";
+    }
+    WritePrivateProfileStringW(L"gpu_report", L"last", rep.empty() ? nullptr : Hex(rep).c_str(), g_ini);
+    return r;
+}
+static std::wstring TakeGpuReport() {
+    std::vector<wchar_t> v(65536);
+    GetPrivateProfileStringW(L"gpu_report", L"last", L"", v.data(), (DWORD)v.size(), g_ini);
+    WritePrivateProfileStringW(L"gpu_report", L"last", nullptr, g_ini);
+    return Unhex(v.data());
+}
+// The (i) tip: what Use Intel changed (or would change) for this app, and what switching it off (or on) does.
+static std::wstring GpuInfo(const std::wstring& exe) {
+    std::wstring t, cur; bool had = ReadGpuPref(exe, cur);
+    std::wstring wb = WinBackupDesc(exe);
+    nv::Backup b = nv::BackupFor(exe);
+    if (!wb.empty() || b.ok) {
+        t = L"Switched to Intel here. Changed:\n";
+        if (!wb.empty()) t += L"• Windows (Settings > Display > Graphics): was " + wb + L", now " + (had ? L"\"" + cur + L"\"" : std::wstring(L"nothing")) + L"\n";
+        if (b.ok) {
+            if (b.created) t += L"• NVIDIA: had no profile for it; profile \"" + b.profile + L"\" was created with Integrated\n";
+            else {
+                t += L"• NVIDIA profile \"" + b.profile + L"\":\n";
+                for (int i = 0; i < 2; i++)
+                    t += std::wstring(L"     ") + nv::kIdName[i] + L": was " + nv::Desc(b.before[i]) + ((b.changed >> i) & 1 ? L", set to 0x0 Integrated" : L", left as it is") + L"\n";
+                std::vector<std::wstring> apps;
+                for (auto& s : b.snap) if (s.rfind(L"app:", 0) == 0 && _wcsicmp(s.substr(4).c_str(), nv::ExeOf(exe).c_str())) apps.push_back(s.substr(4));
+                if (!apps.empty()) t += L"     the same profile also covers: " + nv::Join(apps, L", ") + L"\n";
+            }
+            if (b.users.size() > 1) t += L"     also relied on by: " + nv::Names(b.users) + L" (switched here too)\n";
+        } else t += L"• NVIDIA: not changed\n";
+        t += L"\nSwitching off:\n";
+        if (!wb.empty()) t += L"• Windows goes back to " + wb + L"\n";
+        if (b.ok) {
+            if (b.users.size() > 1) t += L"• NVIDIA stays on Integrated until the others in that profile are switched off too, then goes back exactly as it was\n";
+            else if (b.created) t += L"• NVIDIA profile \"" + b.profile + L"\" is deleted\n";
+            else t += L"• NVIDIA's values go back exactly as they were (listed above)\n";
+        }
+        t += L"Then everything is read again and compared with how it was; anything different is shown and logged.";
+    } else if (GpuPrefOf(exe) == 1) {
+        t = L"Set to Intel outside this app (Windows: \"" + cur + L"\"), so there's no record here of how it was before.\n\n"
+            L"Switching off removes GpuPreference from Windows' setting (back to Let Windows decide; its other values are kept). NVIDIA isn't touched.";
+    } else {
+        t = L"Switching on changes:\n• Windows (Settings > Display > Graphics): ";
+        t += had ? L"now \"" + cur + L"\" → GpuPreference=1 (Power saving = Intel); its other values are kept\n"
+                 : L"no setting now → GpuPreference=1 (Power saving = Intel)\n";
+        nv::Plan pl = nv::Look(exe);
+        if (pl.err) t += L"• NVIDIA: can't read it (" + nv::Err(pl.err) + L")\n";
+        else if (!pl.found) t += L"• NVIDIA: no profile for it now → a profile of its own with Integrated\n";
+        else {
+            t += L"• NVIDIA profile \"" + pl.profile + L"\":\n";
+            for (int i = 0; i < 2; i++)
+                t += std::wstring(L"     ") + nv::kIdName[i] + L": " + nv::Desc(pl.now[i]) +
+                     (pl.now[i].st != L'a' && pl.now[i].v == 0 ? L" (already Integrated: left as it is)" : L" → 0x0 Integrated") + L"\n";
+            if (!pl.others.empty()) t += L"     this profile also covers " + nv::Join(pl.others, L", ") + L": they get Integrated on NVIDIA's side too\n";
+        }
+        t += L"\nEverything is recorded first; switching off puts it back exactly and checks it.";
+    }
+    return t;
+}
+static std::wstring g_tipExe, g_tipText; static ULONGLONG g_tipT = 0;
+static const std::wstring& GpuInfoCached(const std::wstring& exe) {    // reading NVIDIA's database takes a moment: once per hover
+    if (_wcsicmp(exe.c_str(), g_tipExe.c_str()) || GetTickCount64() - g_tipT > 10000) { g_tipExe = exe; g_tipText = GpuInfo(exe); g_tipT = GetTickCount64(); }
+    return g_tipText;
+}
 static void VramStop() {
     if (g_vq) { PdhCloseQuery(g_vq); g_vq = nullptr; g_vcProc = g_vcAdapter = nullptr; }
     for (auto& p : g_vram) if (p.icon) DestroyIcon(p.icon);
@@ -1802,7 +2207,7 @@ static void EndVramProcess(HWND owner, int i) {
 // ======================================================================= UI: custom-drawn, themed (light / dark), scrollable windows
 // No child controls: every widget is painted here and registers a clickable region ("hot") while painting.
 enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_VRAM, WK_COUNT };
-enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL, A_GPUSW };
+enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL, A_GPUSW, A_GPUINFO };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
 enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH, B_VRAM };
 enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
@@ -2611,14 +3016,25 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
       if (fw > 1) { GraphicsPath fp; RoundPath(fp, RectF(x0, y, std::max(fw, Sf(10)), Sf(10)), Sf(5)); SolidBrush fb(Rgb(0x84CC16)); g.FillPath(&fb, &fp); } }
     y += Sf(26);
     if (g_mon.GpuPowerState() == 4 && g_vram.empty()) { Txt(g, L"The GeForce is asleep: nothing is using it.", F.n, P->sub, x0, y); y += Sf(30); }
-    REAL cName = x0 + Sf(30), cPid = x0 + W * 0.36f, cMem = x0 + W * 0.45f, cBar = x0 + W * 0.55f, cEnd = right - Sf(70), cSw = cEnd - Sf(14) - Sf(170);
-    Txt(g, L"Use Intel = Windows' Power saving GPU setting for that app; it moves when the app restarts.", F.s, P->sub, x0, y, W);
+    REAL cName = x0 + Sf(30), cPid = x0 + W * 0.36f, cMem = x0 + W * 0.45f, cBar = x0 + W * 0.55f, cEnd = right - Sf(70), cSw = cEnd - Sf(14) - Sf(196);
+    Txt(g, L"Use Intel = Windows' Power saving GPU setting + NVIDIA's profile set to Integrated; it moves when the app restarts. (i) shows exactly what changes.", F.s, P->sub, x0, y, W);
     Txt(g, L"dwm.exe draws the screen on the Intel and holds copies of the GeForce apps' windows: it shrinks as those apps move.", F.s, P->sub, x0, y + Sf(18), W);
     y += Sf(46);
     Txt(g, L"App", F.sb, P->sub, cName, y); Txt(g, L"PID", F.sb, P->sub, cPid, y); Txt(g, L"VRAM", F.sb, P->sub, cMem, y);
     Txt(g, L"GPU", F.sb, P->sub, cSw, y);
     // "Use Intel" switch: Windows' per-app graphics preference (Power saving = Intel)
+    std::wstring tipExe; RectF tipR;
     auto gpuSwitch = [&](REAL x, REAL yy, const std::wstring& exe, int pref, int arg) {
+        {   // (i): hover for what this switch changed / changes, and what switching it the other way does
+            REAL d = Sf(16), ix = x, iy = yy + (Sf(30) - d) / 2;
+            bool ih = IsHot(w, A_GPUINFO, arg);
+            Pen ip(Rgb(ih ? 0x38BDF8 : P->sub), Sf(1.2f)); g.DrawEllipse(&ip, ix, iy, d, d);
+            Font fi(L"Georgia", Sf(10), FontStyleBoldItalic, UnitPixel);
+            Txt(g, L"i", fi, ih ? 0x38BDF8 : P->sub, ix, iy + Sf(1), d, StringAlignmentCenter);
+            AddHot(w, RcF(ix - Sf(3), iy - Sf(3), d + Sf(6), d + Sf(6)), A_GPUINFO, arg);
+            if (ih) { tipExe = exe; tipR = RectF(ix, iy, d, d); }
+            x += Sf(24);
+        }
         REAL swd = Sf(30), sh = Sf(16), sy2 = yy + (Sf(30) - sh) / 2;
         bool on = pref == 1, hot = IsHot(w, A_GPUSW, arg);
         GraphicsPath sp; RoundPath(sp, RectF(x, sy2, swd, sh), sh / 2);
@@ -2690,6 +3106,19 @@ static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content 
         HDC dc = g.GetHDC();
         for (auto& ic : icons) DrawIconEx(dc, ic.x - w.sx, ic.y - w.sy, ic.ic, S(16), S(16), 0, nullptr, DI_NORMAL);
         g.ReleaseHDC(dc);
+    }
+    if (!tipExe.empty()) {                     // the (i) tip, above everything else
+        std::wstring d = nv::ExeOf(tipExe) + L"\n" + tipExe + L"\n\n" + GpuInfoCached(tipExe);
+        REAL bw = std::min(W, Sf(640));
+        StringFormat sf; RectF m;
+        g.MeasureString(d.c_str(), -1, &F.s, RectF(0, 0, bw - Sf(20), 10000), &sf, &m);
+        REAL bh = m.Height + Sf(16), bx = std::max(x0, tipR.GetRight() - bw);
+        RECT rc; GetClientRect(w.h, &rc);
+        REAL by = tipR.GetBottom() + Sf(6);
+        if (by + bh > w.sy + rc.bottom) by = std::max((REAL)w.sy, tipR.Y - bh - Sf(6));
+        GraphicsPath tp; RoundPath(tp, RectF(bx, by, bw, bh), Sf(6));
+        SolidBrush tb(Rgb(P->tipBg, 248)); g.FillPath(&tb, &tp);
+        SolidBrush tt(Rgb(P->tipInk)); g.DrawString(d.c_str(), -1, &F.s, RectF(bx + Sf(10), by + Sf(8), bw - Sf(20), bh), &sf, &tt);
     }
     return (int)((y + Sf(24)) * 96 / w.dpi) + 1;
 }
@@ -3189,14 +3618,44 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
     case A_ANCHOR: g_s.ovAnchor = a; Save(); OvRender(); break;
     case A_STOGGLE: ToggleStart(w.h, a); break;
     case A_KILL: EndVramProcess(w.h, a); break;
-    case A_GPUSW: {                    // Use Intel on / off for one app
+    case A_GPUSW: {                    // Use Intel on / off for one app: Windows' setting and NVIDIA's profile together
         std::wstring exe; int pref = 0;
         if (a >= 100000) { int j = a - 100000; if (j < (int)g_movedList.size()) { exe = g_movedList[j]; pref = GpuPrefOf(exe); } }
         else if (a < (int)g_vram.size()) { exe = g_vram[a].file; pref = g_vram[a].pref; }
         if (exe.empty()) break;
-        DWORD r = SetUseIntel(exe, pref != 1);
-        if (r) { wchar_t msg[512] = L""; FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r, 0, msg, 512, nullptr);
-                 MessageBoxW(w.h, (L"Couldn't change the GPU setting:\n" + std::wstring(msg)).c_str(), L"VRAM by app — Llano Fan Sync", MB_OK | MB_ICONWARNING); }
+        bool on = pref != 1, withNv = true;
+        const wchar_t* cap = L"VRAM by app — Llano Fan Sync";
+        if (on) {                      // a shared NVIDIA profile changes the other programs in it too: ask first
+            nv::Plan pl = nv::Look(exe);
+            bool shared = pl.found && !pl.others.empty() && !nv::ReadBackupOf(pl.profile).ok;   // not already on Integrated from here
+            if (shared) {
+                std::wstring q = L"On NVIDIA's side, " + nv::ExeOf(exe) + L" is in the profile \"" + pl.profile + L"\", which also covers:\n\n    " +
+                                 nv::Join(pl.others, L"\n    ") + L"\n\nSetting it to Integrated there applies to all of these until you switch this off "
+                                 L"(then it goes back exactly as it was).\n\nYes = Windows' setting and NVIDIA's\nNo = Windows' setting only\nCancel = change nothing";
+                int k = MessageBoxW(w.h, q.c_str(), cap, MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (k == IDCANCEL) break;
+                withNv = k == IDYES;
+            }
+        }
+        DWORD r = GpuSwitchApply(exe, on, withNv);
+        if (r == ERROR_ELEVATION_REQUIRED) {               // NVIDIA wants admin for this one: ask Windows (UAC) for this action only
+            std::wstring params = std::wstring(L"/gpu-set ") + (on ? L"1" : L"0") + (withNv ? L"1 " : L"0 ") + Hex(exe);
+            SHELLEXECUTEINFOW se = { sizeof se };
+            se.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; se.hwnd = w.h; se.lpVerb = L"runas";
+            se.lpFile = g_exe; se.lpParameters = params.c_str(); se.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&se)) r = GetLastError();
+            else { r = ERROR_GEN_FAILURE; if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); GetExitCodeProcess(se.hProcess, &r); CloseHandle(se.hProcess); } }
+            if (r == ERROR_CANCELLED) {
+                if (on) SetUseIntel(exe, false);       // declined: undo the Windows half so nothing is half-done
+                MessageBoxW(w.h, L"Nothing was changed (administrator approval was declined).", cap, MB_OK | MB_ICONINFORMATION);
+                r = 0;
+            }
+        }
+        if (r && r != ERROR_CANCELLED) { wchar_t msg[512] = L""; FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r, 0, msg, 512, nullptr);
+                 MessageBoxW(w.h, (L"Couldn't change the GPU setting:\n" + std::wstring(msg)).c_str(), cap, MB_OK | MB_ICONWARNING); }
+        std::wstring rep = TakeGpuReport();
+        if (!rep.empty()) MessageBoxW(w.h, rep.c_str(), cap, MB_OK | (rep.find(L"Not everything") != std::wstring::npos || rep.find(L"couldn't") != std::wstring::npos ? MB_ICONWARNING : MB_ICONINFORMATION));
+        g_tipExe.clear();
         for (auto& p : g_vram) if (!_wcsicmp(p.file.c_str(), exe.c_str())) p.pref = GpuPrefOf(exe);
         break;
     }
@@ -3361,6 +3820,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
         DWORD r = ApplyStartupOp(Unhex(hex));
         CoUninitialize();
         return (int)r;
+    }
+    if (cmd && wcsstr(cmd, L"/gpu-set ")) {                 // elevated helper (UAC on demand): one Use Intel switch, then exit
+        GetModuleFileNameW(nullptr, g_exe, MAX_PATH);
+        wchar_t dir[MAX_PATH]; wcscpy(dir, g_exe); *wcsrchr(dir, L'\\') = 0;
+        swprintf(g_ini, MAX_PATH, L"%s\\LlanoFanSync.ini", dir);
+        swprintf(g_log, MAX_PATH, L"%s\\LlanoFanSync.log", dir);
+        const wchar_t* a = wcsstr(cmd, L"/gpu-set ") + 9;
+        if (wcslen(a) < 4) return ERROR_INVALID_PARAMETER;
+        bool on = a[0] == L'1', withNv = a[1] == L'1';
+        std::wstring hex = a + 3; while (!hex.empty() && iswspace(hex.back())) hex.pop_back();
+        DWORD r = GpuSwitchApply(Unhex(hex), on, withNv);
+        return (int)(r == ERROR_ELEVATION_REQUIRED ? ERROR_ACCESS_DENIED : r);
     }
     CreateMutexW(nullptr, TRUE, L"Local\\LlanoFanSync");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {           // already running: just open its window
