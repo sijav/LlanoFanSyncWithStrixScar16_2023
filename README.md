@@ -23,6 +23,9 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
 - **History chart:** tick any combination of sensors. Each unit (%, rpm, °C, W, MHz, GB, MB/s, fps, dB) gets its own
   band on one shared time axis, so you can line up a power spike with the temperature and fan change it caused.
   Hover to read every value at that moment. 1 minute to 1 hour.
+- **VRAM by app:** a window listing every app's dedicated memory on the GeForce (not the Intel iGPU), biggest first,
+  with an **End** button per app (confirms first; asks for admin approval via UAC only if that app runs elevated;
+  Windows-critical processes are refused). Its counters are read only while the window is open.
 - **Bigger windows:** the corner icon on each curve and on the chart opens it in its own resizable window.
 - **Overlay:** always-on-top readout over games. Numbers, a chart, or both; its own sensor list and time range;
   background on/off, colour and opacity; text colour, size and outline; overall opacity; 9 anchor positions or drag it

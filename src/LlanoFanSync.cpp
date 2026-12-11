@@ -31,6 +31,8 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <taskschd.h>
+#include <dxgi.h>
+#include <tlhelp32.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include <devguid.h>
@@ -62,6 +64,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #pragma comment(lib, "taskschd.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "version.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace Gdiplus;
@@ -1013,6 +1016,7 @@ static void InvalidateAll();
 static void OvRender(bool force = false);
 static void OvApply();
 static int MonFlags(unsigned long long& need);
+static void VramTick();
 static void Tick() {
     g_tick++;
     if (g_tick % 5 == 0) {
@@ -1040,6 +1044,7 @@ static void Tick() {
     DWORD t; g_live.cpuT = (f & M_CPUT) && g_atk.Get(0x00120094, t) ? (int)(t & 0xFFFF) : -1;
     g_mon.Sample(f, need);
     if (f & M_FPS) { g_fps.Start(); g_fps.Read(); } else g_fps.Stop();
+    VramTick();                                   // per-app VRAM: only while its window is open
     Record();
     InvalidateAll();
     OvRender();
@@ -1589,15 +1594,151 @@ static void ToggleStart(HWND owner, int i) {
     ScanStartup();
 }
 
+// ======================================================================= VRAM by app (GeForce only; read only while its window is open)
+// Per-process "Dedicated Usage" from PDH "GPU Process Memory" (what Task Manager > Details > Dedicated GPU memory shows),
+// filtered to the NVIDIA adapter's LUID (found with DXGI). Neither wakes a sleeping GPU.
+struct VramProc { DWORD pid = 0; double mb = 0; std::wstring name, file; HICON icon = nullptr; bool iconTried = false; };
+static std::vector<VramProc> g_vram;
+static PDH_HQUERY g_vq = nullptr;
+static PDH_HCOUNTER g_vcProc = nullptr, g_vcAdapter = nullptr;
+static wchar_t g_gfLuid[48] = L"";          // e.g. "luid_0x00000000_0x00018e27"
+static std::wstring g_gfName;
+static double g_gfTotalMB = 0, g_gfUsedMB = -1;
+static bool FindGeForce() {
+    if (g_gfLuid[0]) return true;
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f))) return false;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d); a->Release();
+        if (d.VendorId == 0x10DE) {
+            swprintf(g_gfLuid, 48, L"luid_0x%08x_0x%08x", (unsigned)d.AdapterLuid.HighPart, (unsigned)d.AdapterLuid.LowPart);
+            g_gfName = d.Description; g_gfTotalMB = d.DedicatedVideoMemory / 1048576.0;
+            break;
+        }
+    }
+    f->Release();
+    return g_gfLuid[0] != 0;
+}
+static void VramStop() {
+    if (g_vq) { PdhCloseQuery(g_vq); g_vq = nullptr; g_vcProc = g_vcAdapter = nullptr; }
+    for (auto& p : g_vram) if (p.icon) DestroyIcon(p.icon);
+    g_vram.clear(); g_gfUsedMB = -1;
+}
+static void VramSample() {
+    if (!FindGeForce()) return;
+    if (!g_vq) {
+        if (PdhOpenQueryW(nullptr, 0, &g_vq) != ERROR_SUCCESS) { g_vq = nullptr; return; }
+        PdhAddEnglishCounterW(g_vq, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &g_vcProc);
+        PdhAddEnglishCounterW(g_vq, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &g_vcAdapter);
+    }
+    if (PdhCollectQueryData(g_vq) != ERROR_SUCCESS) return;      // byte counts, not rates: one sample is enough
+    std::vector<VramProc> now;
+    std::vector<BYTE> b; PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD n = 0;
+    if (Monitor::Arr(g_vcProc, b, it, n))
+        for (DWORD i = 0; i < n; i++) {
+            std::wstring inst = it[i].szName; for (auto& c : inst) c = towlower(c);
+            if (inst.find(g_gfLuid) == std::wstring::npos || inst.rfind(L"pid_", 0) != 0) continue;
+            DWORD pid = wcstoul(inst.c_str() + 4, nullptr, 10);
+            double mb = it[i].FmtValue.doubleValue / 1048576.0;
+            if (mb < 0.05) continue;
+            bool found = false;
+            for (auto& p : now) if (p.pid == pid) { p.mb += mb; found = true; }
+            if (!found) { VramProc p; p.pid = pid; p.mb = mb; now.push_back(p); }
+        }
+    g_gfUsedMB = -1;
+    if (Monitor::Arr(g_vcAdapter, b, it, n))
+        for (DWORD i = 0; i < n; i++) {
+            std::wstring inst = it[i].szName; for (auto& c : inst) c = towlower(c);
+            if (inst.find(g_gfLuid) != std::wstring::npos) g_gfUsedMB = std::max(0.0, g_gfUsedMB) + it[i].FmtValue.doubleValue / 1048576.0;
+        }
+    bool needNames = false;
+    for (auto& p : now) {                      // keep what we already know about a process
+        for (auto& o : g_vram) if (o.pid == p.pid) { p.name = o.name; p.file = o.file; p.icon = o.icon; p.iconTried = o.iconTried; o.icon = nullptr; }
+        if (p.name.empty()) {
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid);
+            if (h) {
+                wchar_t path[MAX_PATH]; DWORD len = MAX_PATH;
+                if (QueryFullProcessImageNameW(h, 0, path, &len)) { p.file = path; const wchar_t* s = wcsrchr(path, L'\\'); p.name = s ? s + 1 : path; }
+                CloseHandle(h);
+            }
+            if (p.name.empty()) needNames = true;
+        }
+    }
+    if (needNames) {                          // protected processes: at least their name
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe = { sizeof pe };
+            for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+                for (auto& p : now) if (p.name.empty() && p.pid == pe.th32ProcessID) p.name = pe.szExeFile;
+            CloseHandle(snap);
+        }
+        for (auto& p : now) if (p.name.empty()) p.name = L"(ended or hidden)";
+    }
+    for (auto& o : g_vram) if (o.icon) DestroyIcon(o.icon);
+    std::sort(now.begin(), now.end(), [](const VramProc& a, const VramProc& b) { return a.mb > b.mb; });
+    g_vram.swap(now);
+}
+// ---- end a process (with a UAC prompt when it runs elevated). Checks the PID still belongs to the same exe first.
+static bool CriticalProcess(const std::wstring& exe) {
+    for (auto n : { L"csrss.exe", L"wininit.exe", L"winlogon.exe", L"lsass.exe", L"services.exe", L"smss.exe", L"System", L"Registry", L"Secure System" })
+        if (!_wcsicmp(exe.c_str(), n)) return true;
+    return false;
+}
+static DWORD KillProcess(DWORD pid, const std::wstring& exe) {     // runs in the app, or in the elevated helper
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError();
+    wchar_t path[MAX_PATH]; DWORD len = MAX_PATH; DWORD r = 0;
+    if (QueryFullProcessImageNameW(h, 0, path, &len)) {
+        const wchar_t* s = wcsrchr(path, L'\\');
+        if (_wcsicmp(s ? s + 1 : path, exe.c_str())) r = ERROR_NOT_FOUND;      // the PID was reused by another program
+    }
+    if (!r && !TerminateProcess(h, 1)) r = GetLastError();
+    CloseHandle(h);
+    return r;
+}
+static void EndVramProcess(HWND owner, int i) {
+    if (i < 0 || i >= (int)g_vram.size()) return;
+    VramProc p = g_vram[i];
+    if (p.pid == GetCurrentProcessId()) return;
+    if (CriticalProcess(p.name)) {
+        MessageBoxW(owner, (p.name + L" is part of Windows itself; ending it would crash or lock up Windows, so it isn't ended here.").c_str(),
+                    L"VRAM by app — Llano Fan Sync", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t mb[64]; swprintf(mb, 64, p.mb >= 1024 ? L"%.2f GB" : L"%.0f MB", p.mb >= 1024 ? p.mb / 1024 : p.mb);
+    std::wstring q = L"End " + p.name + L" (PID " + std::to_wstring(p.pid) + L")?\nIt holds " + mb + L" of GeForce memory.\n\nUnsaved work in it will be lost.";
+    if (!_wcsicmp(p.name.c_str(), L"dwm.exe")) q += L"\n\ndwm.exe draws the desktop: the screen goes black for a moment and Windows restarts it.";
+    if (MessageBoxW(owner, q.c_str(), L"VRAM by app — Llano Fan Sync", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    DWORD r = KillProcess(p.pid, p.name);
+    if (r == ERROR_ACCESS_DENIED) {                         // it runs as admin: ask Windows (UAC) for this one action
+        std::wstring params = L"/kill " + std::to_wstring(p.pid) + L" " + Hex(p.name);
+        SHELLEXECUTEINFOW se = { sizeof se };
+        se.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; se.hwnd = owner; se.lpVerb = L"runas";
+        se.lpFile = g_exe; se.lpParameters = params.c_str(); se.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&se)) r = GetLastError();
+        else { r = ERROR_GEN_FAILURE; if (se.hProcess) { WaitForSingleObject(se.hProcess, 15000); GetExitCodeProcess(se.hProcess, &r); CloseHandle(se.hProcess); } }
+    }
+    if (r == 0) Log(L"vram: ended %s (PID %lu, %s)", p.name.c_str(), p.pid, mb);
+    else if (r != ERROR_CANCELLED) {
+        wchar_t msg[512] = L"";
+        if (r == ERROR_NOT_FOUND) wcscpy(msg, L"That PID now belongs to a different program, so nothing was ended.");
+        else FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r, 0, msg, 512, nullptr);
+        MessageBoxW(owner, (L"Couldn't end " + p.name + L":\n" + msg).c_str(), L"VRAM by app — Llano Fan Sync", MB_OK | MB_ICONWARNING);
+    }
+    Sleep(300);
+    VramSample();
+}
+
 // ======================================================================= UI: custom-drawn, themed (light / dark), scrollable windows
 // No child controls: every widget is painted here and registers a clickable region ("hot") while painting.
-enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_COUNT };
-enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE };
+enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTUP, WK_VRAM, WK_COUNT };
+enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
-enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH };
+enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH, B_VRAM };
 enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
 enum { SL_OVOPAC, SL_OVBGOPAC, SL_OVW, SL_OVH };
-enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_STARTUP, MENU_EXIT };
+enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_STARTUP, MENU_VRAM, MENU_EXIT };
 static const UINT WM_APP_OVMENU = WM_APP + 3, WM_APP_RELAYOUT = WM_APP + 4;
 
 struct Hot { RECT r; int act, arg; };
@@ -2205,6 +2346,7 @@ static int PaintMain(Graphics& g, Win& w, Fonts& F) {
     Button(g, w, F, RectF(x, y1 - Sf(3), Sf(150), Sf(28)), L"Overlay settings…", B_OVSET); x += Sf(170);
     Toggle(g, w, F, x, y1, L"Lock overlay in place (click-through)", g_s.ovLocked != 0, T_OVLOCK, g_s.ovOn != 0);
     Button(g, w, F, RectF(Sf((REAL)w.cw - 16) - Sf(140), y1 - Sf(3), Sf(140), Sf(28)), L"Startup apps…", B_STARTUP);
+    Button(g, w, F, RectF(Sf((REAL)w.cw - 16) - Sf(290), y1 - Sf(3), Sf(140), Sf(28)), L"VRAM by app…", B_VRAM);
     x = Sf(16);
     x += Toggle(g, w, F, x, y2, L"Start with Windows", g_startup, T_STARTUP) + Sf(24);
     Txt(g, L"Update every", F.n, P->ink, x, y2 + Sf(2)); x += TextW(g, L"Update every", F.n) + Sf(6);
@@ -2381,6 +2523,65 @@ static int PaintStartup(Graphics& g, Win& w, Fonts& F) {     // returns content 
     return (int)((y + Sf(24)) * 96 / w.dpi) + 1;
 }
 
+// ---- VRAM by app window
+static int PaintVram(Graphics& g, Win& w, Fonts& F) {        // returns content height (96-dpi units)
+    REAL x0 = Sf(16), right = Sf((REAL)w.cw - 16), y = Sf(14), W = right - x0;
+    Txt(g, L"GeForce memory by app", F.h, P->ink, x0, y);
+    std::wstring sub = (g_gfName.empty() ? std::wstring(L"NVIDIA GPU") : g_gfName) +
+        L"  ·  VRAM each app holds on the GeForce only (not the Intel iGPU)  ·  read only while this window is open";
+    Txt(g, sub.c_str(), F.s, P->sub, x0, y + Sf(24), W);
+    y += Sf(56);
+    wchar_t t[160];
+    double used = g_gfUsedMB >= 0 ? g_gfUsedMB : 0; for (auto& p : g_vram) if (g_gfUsedMB < 0) used += p.mb;
+    if (!g_gfLuid[0]) swprintf(t, 160, L"No NVIDIA GPU found.");
+    else swprintf(t, 160, L"In use: %.2f GB of %.1f GB   ·   %d apps", used / 1024, g_gfTotalMB / 1024, (int)g_vram.size());
+    Txt(g, t, F.b, P->ink, x0, y);
+    y += Sf(24);
+    { GraphicsPath bp; RoundPath(bp, RectF(x0, y, W, Sf(10)), Sf(5)); SolidBrush bb(Rgb(P->btn)); g.FillPath(&bb, &bp);
+      REAL fw = g_gfTotalMB > 0 ? (REAL)std::min(1.0, used / g_gfTotalMB) * W : 0;
+      if (fw > 1) { GraphicsPath fp; RoundPath(fp, RectF(x0, y, std::max(fw, Sf(10)), Sf(10)), Sf(5)); SolidBrush fb(Rgb(0x84CC16)); g.FillPath(&fb, &fp); } }
+    y += Sf(26);
+    if (g_mon.GpuPowerState() == 4 && g_vram.empty()) { Txt(g, L"The GeForce is asleep: nothing is using it.", F.n, P->sub, x0, y); y += Sf(30); }
+    REAL cName = x0 + Sf(30), cPid = x0 + W * 0.46f, cMem = x0 + W * 0.56f, cBar = x0 + W * 0.68f, cEnd = right - Sf(70);
+    Txt(g, L"App", F.sb, P->sub, cName, y); Txt(g, L"PID", F.sb, P->sub, cPid, y); Txt(g, L"VRAM", F.sb, P->sub, cMem, y);
+    y += Sf(22);
+    Pen line(Rgb(P->line), Sf(1)); g.DrawLine(&line, x0, y - Sf(3), right, y - Sf(3));
+    const REAL rh = Sf(30);
+    struct IconAt { HICON ic; int x, y; }; std::vector<IconAt> icons;
+    double top = g_vram.empty() ? 1 : std::max(1.0, g_vram[0].mb);
+    for (int i = 0; i < (int)g_vram.size(); i++) {
+        VramProc& p = g_vram[i];
+        if (i % 2) { SolidBrush zb(Rgb(P->card)); g.FillRectangle(&zb, RectF(x0, y, W, rh)); }
+        if (!p.iconTried) {
+            p.iconTried = true;
+            if (!p.file.empty()) { SHFILEINFOW sfi = {}; if (SHGetFileInfoW(p.file.c_str(), 0, &sfi, sizeof sfi, SHGFI_ICON | SHGFI_SMALLICON)) p.icon = sfi.hIcon; }
+        }
+        if (p.icon) icons.push_back({ p.icon, (int)(x0 + Sf(6)), (int)(y + (rh - Sf(16)) / 2) });
+        REAL ty = y + (rh - Sf(16)) / 2;
+        Txt(g, p.name.c_str(), F.n, P->ink, cName, ty, cPid - cName - Sf(10));
+        swprintf(t, 160, L"%lu", p.pid); Txt(g, t, F.n, P->sub, cPid, ty);
+        swprintf(t, 160, p.mb >= 1024 ? L"%.2f GB" : L"%.0f MB", p.mb >= 1024 ? p.mb / 1024 : p.mb); Txt(g, t, F.b, P->ink, cMem, ty);
+        REAL bw = (cEnd - Sf(16) - cBar) * (REAL)(p.mb / top);
+        GraphicsPath bp; RoundPath(bp, RectF(cBar, y + rh / 2 - Sf(4), std::max(bw, Sf(4)), Sf(8)), Sf(4)); SolidBrush bb(Rgb(0x84CC16, 200)); g.FillPath(&bb, &bp);
+        if (p.pid != GetCurrentProcessId()) {
+            bool crit = CriticalProcess(p.name), hot = IsHot(w, A_KILL, i);
+            RectF br(cEnd, y + Sf(4), Sf(70), rh - Sf(8));
+            GraphicsPath kp; RoundPath(kp, br, Sf(5));
+            SolidBrush kb(Rgb(crit ? P->btn : hot ? 0xDC2626 : P->btn)); g.FillPath(&kb, &kp);
+            Pen kpn(Rgb(crit ? P->line : 0xDC2626), Sf(1)); g.DrawPath(&kpn, &kp);
+            Txt(g, crit ? L"Windows" : L"End", F.n, crit ? P->sub : hot ? 0xFFFFFF : 0xEF4444, br.X, br.Y + (br.Height - Sf(17)) / 2, br.Width, StringAlignmentCenter);
+            if (!crit) AddHot(w, RcF(br.X, br.Y, br.Width, br.Height), A_KILL, i);
+        }
+        y += rh;
+    }
+    if (!icons.empty()) {
+        HDC dc = g.GetHDC();
+        for (auto& ic : icons) DrawIconEx(dc, ic.x - w.sx, ic.y - w.sy, ic.ic, S(16), S(16), 0, nullptr, DI_NORMAL);
+        g.ReleaseHDC(dc);
+    }
+    return (int)((y + Sf(24)) * 96 / w.dpi) + 1;
+}
+
 static void PaintWin(Win& w, HDC hdc) {
     RECT rc; GetClientRect(w.h, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
@@ -2401,6 +2602,7 @@ static void PaintWin(Win& w, HDC hdc) {
         case WK_ZHIST: needH = PaintZoomHist(g, w, F); break;
         case WK_OVSET: needH = PaintOvSet(g, w, F); break;
         case WK_STARTUP: needH = std::max(400, PaintStartup(g, w, F)); break;
+        case WK_VRAM: needH = std::max(300, PaintVram(g, w, F)); break;
         default: PaintZoomCurve(g, w, F); break;
         }
     }
@@ -2467,6 +2669,7 @@ static void UpdateActivity() {
     }
 }
 static bool Shown(int kind) { return g_w[kind].h && IsWindowVisible(g_w[kind].h) && !IsIconic(g_w[kind].h); }
+static void VramTick() { if (Shown(WK_VRAM)) VramSample(); else if (g_vq) VramStop(); }
 // Which sensor groups to read this tick.
 // Always (measured ~0.6-1.7 ms each per 2 s, no side effects): CPU clocks/usage, CPU power, CPU temp, ACPI temp,
 // memory, disk activity - so their history is always complete.
@@ -2511,20 +2714,22 @@ static void OpenWin(int kind) {
     if (!w.h) {
         static const wchar_t* titles[WK_COUNT] = { L"Llano Fan Sync", L"GPU fan → pad curve — Llano Fan Sync", L"CPU fan → pad curve — Llano Fan Sync",
                                                    L"System fan → pad curve — Llano Fan Sync", L"History — Llano Fan Sync", L"Overlay settings — Llano Fan Sync",
-                                                   L"Startup apps — Llano Fan Sync" };
+                                                   L"Startup apps — Llano Fan Sync", L"VRAM by app — Llano Fan Sync" };
         w.kind = kind;
-        w.minW = kind == WK_OVSET ? 660 : kind == WK_ZHIST ? 620 : kind == WK_STARTUP ? 1040 : 440;
-        w.minH = kind == WK_OVSET ? 900 : kind == WK_ZHIST ? 420 : kind == WK_STARTUP ? 400 : 340;
+        w.minW = kind == WK_OVSET ? 660 : kind == WK_ZHIST ? 620 : kind == WK_STARTUP ? 1040 : kind == WK_VRAM ? 600 : 440;
+        w.minH = kind == WK_OVSET ? 900 : kind == WK_ZHIST ? 420 : kind == WK_STARTUP ? 400 : kind == WK_VRAM ? 300 : 340;
         CreateWindowExW(0, kWinClass, titles[kind], WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 200, 200, nullptr, nullptr, g_inst, &w);
         if (!w.h) return;
         ThemeWindow(w.h);
         MONITORINFO mi = { sizeof mi }; GetMonitorInfoW(MonitorFromWindow(w.h, MONITOR_DEFAULTTOPRIMARY), &mi);
         int ww = mi.rcWork.right - mi.rcWork.left, wh = mi.rcWork.bottom - mi.rcWork.top;
         if (kind == WK_OVSET) CenterOnWork(w.h, MulDiv(700, w.dpi, 96), MulDiv(960, w.dpi, 96));
+        else if (kind == WK_VRAM) CenterOnWork(w.h, MulDiv(820, w.dpi, 96), MulDiv(640, w.dpi, 96));
         else CenterOnWork(w.h, ww * 85 / 100, wh * 85 / 100);
         Layout(w);
     }
     if (kind == WK_STARTUP) { ScanStartup(); InvalidateRect(w.h, nullptr, FALSE); }
+    if (kind == WK_VRAM) { VramSample(); InvalidateRect(w.h, nullptr, FALSE); }
     if (IsIconic(w.h)) ShowWindow(w.h, SW_RESTORE); else ShowWindow(w.h, SW_SHOW);
     SetForegroundWindow(w.h);
     UpdateActivity();
@@ -2787,6 +2992,7 @@ static void ShowMenu(POINT pt) {
     AppendMenuW(mn, MF_STRING | (g_s.ovLocked ? MF_CHECKED : 0) | (g_s.ovOn ? 0 : MF_GRAYED), MENU_OVLOCK, L"Lock overlay in place (click-through)");
     AppendMenuW(mn, MF_STRING, MENU_OVSET, L"Overlay settings…");
     AppendMenuW(mn, MF_STRING, MENU_STARTUP, L"Startup apps…");
+    AppendMenuW(mn, MF_STRING, MENU_VRAM, L"VRAM by app…");
     AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mn, MF_STRING, MENU_EXIT, L"Exit");
     SetMenuDefaultItem(mn, MENU_OPEN, FALSE);
@@ -2801,6 +3007,7 @@ static void ShowMenu(POINT pt) {
     case MENU_OVLOCK: g_s.ovLocked = !g_s.ovLocked; Save(); OvApply(); break;
     case MENU_OVSET: OpenWin(WK_OVSET); break;
     case MENU_STARTUP: OpenWin(WK_STARTUP); break;
+    case MENU_VRAM: OpenWin(WK_VRAM); break;
     case MENU_EXIT: DestroyWindow(g_w[WK_MAIN].h); break;
     }
     InvalidateAll();
@@ -2824,6 +3031,7 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
         switch (a) {
         case B_OVSET: OpenWin(WK_OVSET); break;
         case B_STARTUP: OpenWin(WK_STARTUP); break;
+        case B_VRAM: OpenWin(WK_VRAM); break;
         case B_SREFRESH: ScanStartup(); break;
         case B_TAKEBACK: SetPaused(false); Tick(); break;
         case B_PICK: w.pick = !w.pick; break;
@@ -2868,6 +3076,7 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
     case A_SWATCH: (a / 100 == 0 ? g_s.ovTextColor : g_s.ovBgColor) = (int)(a / 100 == 0 ? kTxtSw : kBgSw)[a % 100]; Save(); OvRender(); break;
     case A_ANCHOR: g_s.ovAnchor = a; Save(); OvRender(); break;
     case A_STOGGLE: ToggleStart(w.h, a); break;
+    case A_KILL: EndVramProcess(w.h, a); break;
     }
     InvalidateAll();
 }
@@ -2997,7 +3206,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
             for (int k = 1; k < WK_COUNT; k++) if (g_w[k].h) DestroyWindow(g_w[k].h);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             if (g_ov) DestroyWindow(g_ov);
-            g_mon.Stop(); g_fps.Stop();
+            g_mon.Stop(); g_fps.Stop(); VramStop();
             Log(L"exit");
             PostQuitMessage(0);
         } else {
@@ -3011,6 +3220,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     g_inst = inst;
+    if (cmd && wcsstr(cmd, L"/kill ")) {                    // elevated helper: end one process (VRAM by app), then exit
+        wchar_t* a = wcsstr(cmd, L"/kill ") + 6;
+        DWORD pid = wcstoul(a, &a, 10);
+        while (*a == L' ') a++;
+        std::wstring hex = a; while (!hex.empty() && iswspace(hex.back())) hex.pop_back();
+        std::wstring exe = Unhex(hex);
+        return (int)(CriticalProcess(exe) ? ERROR_ACCESS_DENIED : KillProcess(pid, exe));
+    }
     if (cmd && wcsstr(cmd, L"/startup-set ")) {             // elevated helper (started on demand with a UAC prompt): one change, then exit
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::wstring hex = wcsstr(cmd, L"/startup-set ") + 13;
