@@ -203,11 +203,16 @@ NVML is never called while the dGPU is asleep (D3), so the app never wakes it.
 FPS needs either admin rights or membership of the Windows group **Performance Log Users** (to start an ETW
 session). It follows the app in front; if that app isn't drawing frames, the busiest one that is.
 
-- **FPS** comes from the time between the app's *Present* calls, using each event's own timestamp, averaged over the
-  newest 0.25–1 s of frames (the overlay's interval). Events are delivered every 200 ms (millisecond flush timer).
+- **FPS** = rendered frames per second, averaged over the newest 0.25–1 s of frames (the overlay's interval), from
+  each event's own timestamp. Events are delivered every 200 ms (millisecond flush timer).
+  - Games that send NVIDIA's PC Latency markers (Reflex / DLSS Frame Generation; provider
+    `PCLStatsTraceLoggingProvider`) report the start of every rendered frame, so FPS and 1% low match the game's own
+    counter even with frame generation on. Other games: from the *Present* calls (frames handed to the screen).
+  - **FPS shown** (optional sensor) = every frame handed to the screen, generated ones included, e.g. the "(56)" in
+    "28 (56)".
 - **1% low** = the average frame rate of the slowest 1% of frames in the newest 10 s, recomputed once a second.
-- Both count every frame handed to the screen. With frame generation on, that's the game's "presented" number
-  (e.g. 28 rendered, 56 shown → 56), and the 1% low is for shown frames too.
+- Cost inside the game: one tiny event per frame (Present), plus ~14 markers per frame from NVIDIA's own
+  latency-stats code in games that have it — microseconds per frame.
 
 ## Adapting to another laptop
 

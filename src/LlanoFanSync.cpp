@@ -179,7 +179,7 @@ enum {
     H_GPUF, H_CPUF, H_SYSF, H_PAD, H_GPURPM, H_CPURPM, H_SYSRPM, H_PADRPM, H_PADDB,
     H_GPUT, H_CPUT, H_SYST, H_GPUW, H_CPUW, H_COREW, H_IGPUW,
     H_GPUCLK, H_GPUMEM, H_PCLK, H_ECLK, H_GPUUSE, H_PUSE, H_EUSE, H_ALLUSE,
-    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_VRAMPCT, H_VRAMGB, H_VRAMT, H_FPS, H_FPSLOW,
+    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_VRAMPCT, H_VRAMGB, H_VRAMT, H_FPS, H_FPSLOW, H_FPSSHOWN,
     H_DISK, H_COUNT = H_DISK + 4 * kMaxDisk          // per disk: temperature, active time %, read MB/s, write MB/s
 };
 enum Unit { U_PCT, U_RPM, U_C, U_W, U_MHZ, U_GB, U_MBS, U_FPS, U_DB, U_COUNT };
@@ -228,6 +228,7 @@ static SeriesDef kSeries[H_COUNT] = {
     { L"vram_temp", L"GPU memory temperature", L"VRAM temp", 0xA3E635, U_C, 5 },
     { L"fps",       g_fpsName,               L"FPS",      0xF43F5E, U_FPS, 6 },
     { L"fps_low",   L"FPS 1% low (slowest 1% of frames, last 10 s)", L"1% low", 0xFB7185, U_FPS, 6 },
+    { L"fps_shown", L"FPS shown (incl. generated frames)", L"Shown", 0xFDA4AF, U_FPS, 6 },
     DISK_SERIES(0, 0xF59E0B, 0x06B6D4, 0x22C55E, 0xEF4444),
     DISK_SERIES(1, 0xD946EF, 0x3B82F6, 0x84CC16, 0xFB7185),
     DISK_SERIES(2, 0xA3A3A3, 0x14B8A6, 0x4ADE80, 0xF472B6),
@@ -731,6 +732,7 @@ struct Monitor {
 static const wchar_t* kFpsSession = L"LlanoFanSync FPS";
 static const GUID kDxgiProv = { 0xCA11C036, 0x0102, 0x4A2D, { 0xA6, 0xAD, 0xF0, 0x3C, 0xFE, 0xD5, 0xD3, 0xC9 } };   // Microsoft-Windows-DXGI
 static const GUID kD3d9Prov = { 0x783ACA0A, 0x790E, 0x4D7F, { 0x84, 0x51, 0xAA, 0x85, 0x05, 0x11, 0xC6, 0xB9 } };   // Microsoft-Windows-D3D9
+static const GUID kPclProv = { 0x0D216F06, 0x82A6, 0x4D49, { 0xBC, 0x4F, 0x8F, 0x38, 0xAE, 0x56, 0xEF, 0xAB } };    // NVIDIA PCLStatsTraceLoggingProvider
 struct FpsMeter {
     TRACEHANDLE session = 0, trace = INVALID_PROCESSTRACE_HANDLE;
     HANDLE thread = nullptr;
@@ -738,11 +740,36 @@ struct FpsMeter {
     SRWLOCK lock = SRWLOCK_INIT;
     std::vector<std::pair<DWORD, int>> counts;
     DWORD target = 0, shown = 0;
-    double fps = -1, low1 = -1;
-    // frame times of the app shown (Present-to-Present, from the events' own timestamps), last 10 s
+    double fps = -1, low1 = -1, shownFps = -1;
+    // frame times of the app followed, from the events' own timestamps (100 ns units), last 10 s:
+    //   pres = every frame handed to the screen (DXGI / D3D9 Present), generated frames included;
+    //   rend = rendered frames, from NVIDIA's PC Latency markers (SIMULATION_START, once per game frame) when the game
+    //          sends them (Reflex / DLSS Frame Generation games): what the game's own FPS counter shows.
+    struct Series {
+        LONGLONG lastTs = 0; ULONGLONG lastAt = 0;
+        std::vector<std::pair<LONGLONG, float>> v;               // (timestamp, ms since the previous frame)
+        void Add(LONGLONG ts) {
+            if (lastTs && ts > lastTs && v.size() < 20000) {
+                float ms = (float)((ts - lastTs) / 10000.0);
+                if (ms < 2000) v.push_back({ ts, ms });           // a pause (menu, alt-tab) longer than 2 s isn't a frame
+            }
+            lastTs = ts; lastAt = GetTickCount64();
+        }
+        void Clear() { lastTs = 0; lastAt = 0; v.clear(); }
+        // keeps the newest 10 s; FPS over the newest win (100 ns units); frame times of the 10 s into ft
+        double Calc(LONGLONG win, std::vector<float>& ft) {
+            ft.clear();
+            if (v.empty() || GetTickCount64() - lastAt > 3000) return -1;      // not rendering any more
+            const LONGLONG kSec = 10000000, newest = v.back().first;
+            size_t drop = 0; while (drop < v.size() && v[drop].first <= newest - 10 * kSec) drop++;
+            if (drop) v.erase(v.begin(), v.begin() + drop);
+            int n = 0; double ms = 0;
+            for (auto& f : v) { ft.push_back(f.second); if (f.first > newest - win) { n++; ms += f.second; } }
+            return n >= 2 && ms > 0 ? n * 1000.0 / ms : -1;
+        }
+    };
     volatile DWORD framePid = 0;
-    LONGLONG lastTs = 0;
-    std::vector<std::pair<LONGLONG, float>> frames;             // (timestamp, ms since the previous frame)
+    Series pres, rend;
     std::vector<BYTE> pb;
     EVENT_TRACE_PROPERTIES* Props() {
         pb.assign(sizeof(EVENT_TRACE_PROPERTIES) + 1024, 0);
@@ -751,7 +778,7 @@ struct FpsMeter {
         // FlushTimer in milliseconds (EVENT_TRACE_USE_MS_FLUSH_TIMER): events reach us every 200 ms instead of in 1 s
         // batches (measured with vodka.exe). Only this reader wakes more often; nothing changes inside the game.
         p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x00000010; p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        p->BufferSize = 16; p->MinimumBuffers = 2; p->MaximumBuffers = 8; p->FlushTimer = 200;
+        p->BufferSize = 32; p->MinimumBuffers = 2; p->MaximumBuffers = 16; p->FlushTimer = 200;
         return p;
     }
     void Start();
@@ -760,8 +787,8 @@ struct FpsMeter {
         ControlTraceW(session, nullptr, Props(), EVENT_TRACE_CONTROL_STOP);
         CloseTrace(trace);
         if (thread) { WaitForSingleObject(thread, 3000); CloseHandle(thread); thread = nullptr; }
-        on = false; session = 0; trace = INVALID_PROCESSTRACE_HANDLE; fps = low1 = -1; shown = 0;
-        framePid = 0; lastTs = 0; frames.clear(); lastPick = lastFrameAt = 0;
+        on = false; session = 0; trace = INVALID_PROCESSTRACE_HANDLE; fps = low1 = shownFps = -1; shown = 0;
+        framePid = 0; pres.Clear(); rend.Clear(); lastPick = 0;
         wcscpy(g_fpsName, L"FPS (game in front)");
     }
     static bool ExeName(DWORD pid, wchar_t* out, DWORD n) {
@@ -776,7 +803,7 @@ struct FpsMeter {
     // Windows delivers these events in batches about once a second (measured), so which app to follow is decided over
     // at least 1.1 s of events, and the numbers come from the frames' own timestamps (100 ns units: the real-time
     // consumer converts them to system time), relative to the newest frame, not to "now".
-    ULONGLONG lastPick = 0, lastFrameAt = 0, lowAt = 0;
+    ULONGLONG lastPick = 0, lowAt = 0;
     // fpsWindowMs: FPS is averaged over this much of the newest frames (the overlay's interval, 0.25-1 s);
     // the 1% low is recomputed at most once a second (over the newest 10 s).
     void Read(int fpsWindowMs = 1000) {
@@ -800,26 +827,23 @@ struct FpsMeter {
                     if (ExeName(p.first, nm, MAX_PATH) && !_wcsicmp(nm, L"dwm.exe")) continue;
                     n = p.second; pick = p.first;
                 }
-            if (!pick && shown && now - lastFrameAt < 3000) pick = shown;   // a batch late: keep following the same app
+            if (!pick && shown && now - pres.lastAt < 3000) pick = shown;   // a batch late: keep following the same app
             (void)dt;
         }
-        // FPS over the newest 1 s of frames; 1% low = average frame rate of the slowest 1% of frames in the newest 10 s
-        // (how CapFrameX / PresentMon-based tools report "1% low"). Counts every frame handed to the screen (Present),
-        // so with frame generation on it matches a game's "presented" number.
-        fps = low1 = -1;
-        const LONGLONG kSec = 10000000;
+        // FPS over the newest 0.25-1 s of frames; 1% low = average frame rate of the slowest 1% of frames in the newest
+        // 10 s (how CapFrameX / PresentMon-based tools report "1% low"). From rendered frames when the game sends
+        // NVIDIA's markers (matches the game's own counter), otherwise from frames handed to the screen.
+        fps = low1 = shownFps = -1;
+        LONGLONG win = 10000LL * std::clamp(fpsWindowMs, 250, 1000);
+        std::vector<float> ftP, ftR;
         AcquireSRWLockExclusive(&lock);
-        if (framePid != pick) { framePid = pick; lastTs = 0; frames.clear(); }
-        LONGLONG newest = frames.empty() ? 0 : frames.back().first;
-        size_t drop = 0; while (drop < frames.size() && frames[drop].first <= newest - 10 * kSec) drop++;
-        if (drop) frames.erase(frames.begin(), frames.begin() + drop);
-        std::vector<float> ft; ft.reserve(frames.size());
-        int lastSec = 0; double lastSecMs = 0;
-        LONGLONG win = kSec / 1000 * std::clamp(fpsWindowMs, 250, 1000);
-        for (auto& fr : frames) { ft.push_back(fr.second); if (fr.first > newest - win) { lastSec++; lastSecMs += fr.second; } }
+        if (framePid != pick) { framePid = pick; pres.Clear(); rend.Clear(); }
+        double fP = pres.Calc(win, ftP), fR = rend.Calc(win, ftR);
         ReleaseSRWLockExclusive(&lock);
-        if (!pick || now - lastFrameAt > 3000) { ft.clear(); lowAt = 0; }    // not rendering any more
-        else if (lastSec >= 2 && lastSecMs > 0) fps = lastSec * 1000.0 / lastSecMs;
+        bool useR = fR > 0;
+        shownFps = fP; fps = useR ? fR : fP;
+        std::vector<float>& ft = useR ? ftR : ftP;
+        if (!pick || fps < 0) { ft.clear(); lowAt = 0; }
         if (ft.size() >= 20 && lowAt && now - lowAt < 1000) { low1 = keepLow; ft.clear(); }   // 1% low: once a second
         else if (ft.size() >= 20) lowAt = now;
         if (pick && ft.size() >= 20) {
@@ -840,21 +864,20 @@ struct FpsMeter {
 static FpsMeter g_fps;
 static void WINAPI FpsEvent(PEVENT_RECORD e) {
     const EVENT_HEADER& h = e->EventHeader; USHORT id = h.EventDescriptor.Id;
+    if (IsEqualGUID(h.ProviderId, kPclProv)) {                 // NVIDIA PC Latency marker: payload = marker (UInt32), frame ID (UInt64)
+        if (h.ProcessId != g_fps.framePid || e->UserDataLength < 12) return;
+        ULONG marker; memcpy(&marker, e->UserData, 4);
+        if (marker != 0) return;                               // SIMULATION_START: the start of each game frame
+        AcquireSRWLockExclusive(&g_fps.lock); g_fps.rend.Add(h.TimeStamp.QuadPart); ReleaseSRWLockExclusive(&g_fps.lock);
+        return;
+    }
     bool present = (IsEqualGUID(h.ProviderId, kDxgiProv) && (id == 42 || id == 55)) || (IsEqualGUID(h.ProviderId, kD3d9Prov) && id == 1);
     if (!present) return;
     AcquireSRWLockExclusive(&g_fps.lock);
     bool found = false;
     for (auto& c : g_fps.counts) if (c.first == h.ProcessId) { c.second++; found = true; break; }
     if (!found && g_fps.counts.size() < 512) g_fps.counts.push_back({ h.ProcessId, 1 });
-    if (h.ProcessId == g_fps.framePid) {                       // frame times of the app shown (timestamps in 100 ns units)
-        LONGLONG ts = h.TimeStamp.QuadPart;
-        if (g_fps.lastTs && ts > g_fps.lastTs && g_fps.frames.size() < 20000) {
-            float ms = (float)((ts - g_fps.lastTs) / 10000.0);
-            if (ms < 2000) g_fps.frames.push_back({ ts, ms });          // a pause (menu, alt-tab) longer than 2 s isn't a frame
-        }
-        g_fps.lastTs = ts;
-        g_fps.lastFrameAt = GetTickCount64();
-    }
+    if (h.ProcessId == g_fps.framePid) g_fps.pres.Add(h.TimeStamp.QuadPart);   // frame times of the app followed
     ReleaseSRWLockExclusive(&g_fps.lock);
 }
 static DWORD WINAPI FpsThread(LPVOID) { ProcessTrace(&g_fps.trace, 1, nullptr, nullptr); return 0; }
@@ -878,6 +901,8 @@ void FpsMeter::Start() {
     };
     enable(kDxgiProv, { 42, 55 });
     enable(kD3d9Prov, { 1 });
+    // NVIDIA PC Latency markers (TraceLogging, no event IDs to filter on): only games with Reflex / DLSS-G send them
+    EnableTraceEx2(session, &kPclProv, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, ~0ULL, 0, 0, nullptr);
     EVENT_TRACE_LOGFILEW lf = {};
     lf.LoggerName = (LPWSTR)kFpsSession;
     lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
@@ -1079,6 +1104,7 @@ static void Fill(HSample& s) {
     }
     if (g_fps.on && g_fps.fps >= 0) s.v[H_FPS] = (float)g_fps.fps;
     if (g_fps.on && g_fps.low1 >= 0) s.v[H_FPSLOW] = (float)g_fps.low1;
+    if (g_fps.on && g_fps.shownFps >= 0) s.v[H_FPSSHOWN] = (float)g_fps.shownFps;
     for (int d = 0; d < kMaxDisk; d++) {
         if (M.dT[d] > -100) s.v[H_DISK + 4 * d] = (float)M.dT[d];
         if (M.dAct[d] >= 0) s.v[H_DISK + 4 * d + 1] = (float)M.dAct[d];
@@ -3356,7 +3382,7 @@ static int GroupsFor(unsigned long long need) {
     if (any({ H_GPUT, H_GPUW, H_GPUCLK, H_GPUMEM, H_GPUUSE, H_VRAMPCT, H_VRAMGB, H_VRAMT })) f |= M_GPU;
     if (any({ H_CPUT })) f |= M_CPUT;
     if (any({ H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB })) f |= M_RAM;
-    if (any({ H_FPS, H_FPSLOW })) f |= M_FPS;
+    if (any({ H_FPS, H_FPSLOW, H_FPSSHOWN })) f |= M_FPS;
     for (int d = 0; d < kMaxDisk; d++) {
         if ((need >> (H_DISK + 4 * d)) & 1) f |= M_DISKT;
         if ((need >> (H_DISK + 4 * d + 1)) & 7) f |= M_DISK;
