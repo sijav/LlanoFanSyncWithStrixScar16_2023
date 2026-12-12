@@ -179,7 +179,7 @@ enum {
     H_GPUF, H_CPUF, H_SYSF, H_PAD, H_GPURPM, H_CPURPM, H_SYSRPM, H_PADRPM, H_PADDB,
     H_GPUT, H_CPUT, H_SYST, H_GPUW, H_CPUW, H_COREW, H_IGPUW,
     H_GPUCLK, H_GPUMEM, H_PCLK, H_ECLK, H_GPUUSE, H_PUSE, H_EUSE, H_ALLUSE,
-    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_VRAMPCT, H_VRAMGB, H_VRAMT, H_FPS,
+    H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB, H_VRAMPCT, H_VRAMGB, H_VRAMT, H_FPS, H_FPSLOW,
     H_DISK, H_COUNT = H_DISK + 4 * kMaxDisk          // per disk: temperature, active time %, read MB/s, write MB/s
 };
 enum Unit { U_PCT, U_RPM, U_C, U_W, U_MHZ, U_GB, U_MBS, U_FPS, U_DB, U_COUNT };
@@ -227,6 +227,7 @@ static SeriesDef kSeries[H_COUNT] = {
     { L"vram_gb",   L"GPU memory used",      L"VRAM",     0x84CC16, U_GB, 5 },
     { L"vram_temp", L"GPU memory temperature", L"VRAM temp", 0xA3E635, U_C, 5 },
     { L"fps",       g_fpsName,               L"FPS",      0xF43F5E, U_FPS, 6 },
+    { L"fps_low",   L"FPS 1% low (slowest 1% of frames, last 10 s)", L"1% low", 0xFB7185, U_FPS, 6 },
     DISK_SERIES(0, 0xF59E0B, 0x06B6D4, 0x22C55E, 0xEF4444),
     DISK_SERIES(1, 0xD946EF, 0x3B82F6, 0x84CC16, 0xFB7185),
     DISK_SERIES(2, 0xA3A3A3, 0x14B8A6, 0x4ADE80, 0xF472B6),
@@ -274,6 +275,7 @@ struct Settings {
     int ovOn, ovLocked, ovMode, ovRange, ovLayout, ovSize, ovOutline; // mode: 0 numbers, 1 chart, 2 numbers + chart
     unsigned long long ovMask; int ovTextColor, ovBg, ovBgColor, ovBgOpacity, ovOpacity;
     int ovAnchor, ovX, ovY, ovW, ovH;                                 // anchor: 0 free (dragged), 1..9 = TL TC TR ML MC MR BL BC BR
+    int ovIntervalMs;                                                 // overlay refresh, its own timer (only the overlay's sensors)
 };
 static const wchar_t* kDefaultOvSeries = L"gpu_temp,cpu_temp,gpu_w,cpu_w,gpu_fan,cpu_fan,pad";
 static unsigned long long ParseMask(const wchar_t* s) {
@@ -371,6 +373,7 @@ static void LoadSettings(Settings& s) {
     s.ovAnchor = std::clamp(U(L"overlay_anchor", 3), 0, 9);
     s.ovX = U(L"overlay_x", kNoPos); s.ovY = U(L"overlay_y", kNoPos);
     s.ovW = std::clamp(U(L"overlay_w", 360), 160, 2400); s.ovH = std::clamp(U(L"overlay_h", 150), 60, 1600);
+    s.ovIntervalMs = std::clamp(U(L"overlay_interval_ms", 1000), 250, 5000);
 }
 static void WriteInt(const wchar_t* k, int v, const wchar_t* sec = L"sync") { wchar_t b[16]; swprintf(b, 16, L"%d", v); WritePrivateProfileStringW(sec, k, b, g_ini); }
 static void SaveSettings(const Settings& s) {
@@ -389,6 +392,7 @@ static void SaveSettings(const Settings& s) {
     WriteInt(L"overlay_bg_opacity", s.ovBgOpacity, u); WriteInt(L"overlay_opacity", s.ovOpacity, u);
     WriteInt(L"overlay_anchor", s.ovAnchor, u);
     WriteInt(L"overlay_x", s.ovX, u); WriteInt(L"overlay_y", s.ovY, u); WriteInt(L"overlay_w", s.ovW, u); WriteInt(L"overlay_h", s.ovH, u);
+    WriteInt(L"overlay_interval_ms", s.ovIntervalMs, u);
 }
 static FILETIME IniTime() { WIN32_FILE_ATTRIBUTE_DATA fa = {}; GetFileAttributesExW(g_ini, GetFileExInfoStandard, &fa); return fa.ftLastWriteTime; }
 
@@ -599,10 +603,11 @@ struct Monitor {
         return -1;
     }
     // f = which groups are needed (M_*), need = which history sensors are shown (for per-disk temperatures)
-    void Sample(int f, unsigned long long need) {
+    // only = the groups to touch this time (others keep their last values and stay open: the overlay's own fast tick)
+    void Sample(int f, unsigned long long need, int only = ~0) {
         if (f && !inited) Init();
         // CPU clocks + usage
-        if (f & M_CPU) {
+        if (!(only & M_CPU)) {} else if (f & M_CPU) {
             if (!qCpu) {
                 OpenQ(qCpu, { { L"\\Processor Information(*)\\% Processor Utility", &cUtil }, { L"\\Processor Information(*)\\% Processor Performance", &cPerf },
                               { L"\\Processor Information(*)\\Processor Frequency", &cFreq } });
@@ -627,7 +632,7 @@ struct Monitor {
             }
         } else { CloseQ(qCpu); have = false; }
         // CPU package / cores / iGPU power
-        if (f & M_POW) {
+        if (!(only & M_POW)) {} else if (f & M_POW) {
             if (!qPow) {
                 OpenQ(qPow, { { L"\\Energy Meter(RAPL_Package0_PKG)\\Power", &cPkg }, { L"\\Energy Meter(RAPL_Package0_PP0)\\Power", &cCores },
                               { L"\\Energy Meter(RAPL_Package0_PP1)\\Power", &cIgpu } });
@@ -635,7 +640,7 @@ struct Monitor {
             } else if (PdhCollectQueryData(qPow) == ERROR_SUCCESS) { cpuW = One(cPkg, 0.001); coresW = One(cCores, 0.001); igpuW = One(cIgpu, 0.001); }
         } else { CloseQ(qPow); cpuW = coresW = igpuW = -1; }
         // ACPI thermal zone
-        if (f & M_TZ) {
+        if (!(only & M_TZ)) {} else if (f & M_TZ) {
             if (!qTz) { OpenQ(qTz, { { L"\\Thermal Zone Information(*)\\High Precision Temperature", &cTz } }); }
             if (qTz && PdhCollectQueryData(qTz) == ERROR_SUCCESS) {
                 std::vector<BYTE> bt; PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD nt = 0;
@@ -643,7 +648,7 @@ struct Monitor {
             }
         } else { CloseQ(qTz); sysT = -1000; }
         // NVIDIA GPU (never woken up)
-        if (f & M_GPU) {
+        if (!(only & M_GPU)) {} else if (f & M_GPU) {
             gpuState = GpuPowerState();
             if (gpuState == 4) { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; vramT = -1000; }   // asleep
             else if (NvUp()) {
@@ -666,7 +671,7 @@ struct Monitor {
         } else { NvDown(); gpuT = gpuClk = gpuMem = gpuUse = -1; gpuW = -1; gpuState = 0; vramT = -1000; }
         // GeForce memory in use: Windows' dedicated-usage counter for the GeForce adapter (what Task Manager and the
         // VRAM by app window show). NVML's "used" also counts memory the driver reserves, ~0.3 GB more.
-        if ((f & M_GPU) && FindGeForce()) {
+        if (!(only & M_GPU)) {} else if ((f & M_GPU) && FindGeForce()) {
             if (!qVram) { OpenQ(qVram, { { L"\\GPU Adapter Memory(*)\\Dedicated Usage", &cVram } }); vramGB = vramPct = -1; }
             if (qVram && PdhCollectQueryData(qVram) == ERROR_SUCCESS) {
                 std::vector<BYTE> bv; PDH_FMT_COUNTERVALUE_ITEM_W* iv = nullptr; DWORD nv2 = 0; double mb = -1;
@@ -679,7 +684,7 @@ struct Monitor {
             }
         } else { CloseQ(qVram); vramGB = vramPct = -1; }
         // memory (one system call)
-        if (f & M_RAM) {
+        if (!(only & M_RAM)) {} else if (f & M_RAM) {
             MEMORYSTATUSEX ms = { sizeof ms };
             if (GlobalMemoryStatusEx(&ms)) {
                 const double GB = 1073741824.0;
@@ -688,7 +693,7 @@ struct Monitor {
             }
         } else ramPct = ramGB = ramTotal = commitPct = commitGB = -1;
         // disk activity (all disks in one query)
-        if (f & M_DISK) {
+        if (!(only & M_DISK)) {} else if (f & M_DISK) {
             if (!qDisk) {
                 OpenQ(qDisk, { { L"\\PhysicalDisk(*)\\% Idle Time", &cIdle }, { L"\\PhysicalDisk(*)\\Disk Read Bytes/sec", &cRd },
                                { L"\\PhysicalDisk(*)\\Disk Write Bytes/sec", &cWr } });
@@ -702,7 +707,7 @@ struct Monitor {
         } else { CloseQ(qDisk); for (int d = 0; d < kMaxDisk; d++) dAct[d] = dRd[d] = dWr[d] = -1; }
         // disk temperatures: only the disks whose temperature is shown, at most every 5 s (it is a command to the drive)
         ULONGLONG now = GetTickCount64();
-        for (int d = 0; d < kMaxDisk; d++) {
+        for (int d = 0; d < kMaxDisk && (only & M_DISKT); d++) {
             bool want = (f & M_DISKT) && g_diskPresent[d] && ((need >> (H_DISK + 4 * d)) & 1);
             if (!want) { if (diskH[d]) { CloseHandle(diskH[d]); diskH[d] = nullptr; } dT[d] = -1000; continue; }
             if (dT[d] > -100 && now - diskTAt[d] < 5000) continue;
@@ -733,14 +738,20 @@ struct FpsMeter {
     SRWLOCK lock = SRWLOCK_INIT;
     std::vector<std::pair<DWORD, int>> counts;
     DWORD target = 0, shown = 0;
-    double fps = -1;
+    double fps = -1, low1 = -1;
+    // frame times of the app shown (Present-to-Present, from the events' own timestamps), last 10 s
+    volatile DWORD framePid = 0;
+    LONGLONG lastTs = 0;
+    std::vector<std::pair<LONGLONG, float>> frames;             // (timestamp, ms since the previous frame)
     std::vector<BYTE> pb;
     EVENT_TRACE_PROPERTIES* Props() {
         pb.assign(sizeof(EVENT_TRACE_PROPERTIES) + 1024, 0);
         auto* p = (EVENT_TRACE_PROPERTIES*)pb.data();
         p->Wnode.BufferSize = (ULONG)pb.size(); p->Wnode.Flags = WNODE_FLAG_TRACED_GUID; p->Wnode.ClientContext = 1;
-        p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE; p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        p->BufferSize = 16; p->MinimumBuffers = 2; p->MaximumBuffers = 8; p->FlushTimer = 1;
+        // FlushTimer in milliseconds (EVENT_TRACE_USE_MS_FLUSH_TIMER): events reach us every 200 ms instead of in 1 s
+        // batches (measured with vodka.exe). Only this reader wakes more often; nothing changes inside the game.
+        p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x00000010; p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        p->BufferSize = 16; p->MinimumBuffers = 2; p->MaximumBuffers = 8; p->FlushTimer = 200;
         return p;
     }
     void Start();
@@ -749,7 +760,8 @@ struct FpsMeter {
         ControlTraceW(session, nullptr, Props(), EVENT_TRACE_CONTROL_STOP);
         CloseTrace(trace);
         if (thread) { WaitForSingleObject(thread, 3000); CloseHandle(thread); thread = nullptr; }
-        on = false; session = 0; trace = INVALID_PROCESSTRACE_HANDLE; fps = -1; shown = 0;
+        on = false; session = 0; trace = INVALID_PROCESSTRACE_HANDLE; fps = low1 = -1; shown = 0;
+        framePid = 0; lastTs = 0; frames.clear(); lastPick = lastFrameAt = 0;
         wcscpy(g_fpsName, L"FPS (game in front)");
     }
     static bool ExeName(DWORD pid, wchar_t* out, DWORD n) {
@@ -761,25 +773,62 @@ struct FpsMeter {
         const wchar_t* s = wcsrchr(path, L'\\'); wcsncpy(out, s ? s + 1 : path, n - 1); out[n - 1] = 0;
         return true;
     }
-    void Read() {                     // about once a second: presents per second of the app in front
+    // Windows delivers these events in batches about once a second (measured), so which app to follow is decided over
+    // at least 1.1 s of events, and the numbers come from the frames' own timestamps (100 ns units: the real-time
+    // consumer converts them to system time), relative to the newest frame, not to "now".
+    ULONGLONG lastPick = 0, lastFrameAt = 0, lowAt = 0;
+    // fpsWindowMs: FPS is averaged over this much of the newest frames (the overlay's interval, 0.25-1 s);
+    // the 1% low is recomputed at most once a second (over the newest 10 s).
+    void Read(int fpsWindowMs = 1000) {
         if (!on) return;
-        ULONGLONG now = GetTickCount64(); double dt = (now - lastRead) / 1000.0;
-        if (dt < 0.5) return;
-        lastRead = now;
-        std::vector<std::pair<DWORD, int>> c;
-        AcquireSRWLockExclusive(&lock); c.swap(counts); ReleaseSRWLockExclusive(&lock);
-        DWORD fg = 0; HWND fw = GetForegroundWindow(); if (fw) GetWindowThreadProcessId(fw, &fg);
-        if (fg && fg != GetCurrentProcessId()) target = fg;           // our own window in front: keep the last app
-        int n = 0; DWORD pick = 0;
-        for (auto& p : c) if (p.first == target) { n = p.second; pick = target; }
-        if (!pick)                                                     // the app in front is not rendering: busiest renderer
-            for (auto& p : c) {
-                wchar_t nm[MAX_PATH];
-                if (p.first == GetCurrentProcessId() || p.second <= n) continue;
-                if (ExeName(p.first, nm, MAX_PATH) && !_wcsicmp(nm, L"dwm.exe")) continue;
-                n = p.second; pick = p.first;
-            }
-        fps = pick ? n / dt : -1;
+        double keepLow = low1;
+        ULONGLONG now = GetTickCount64();
+        DWORD pick = shown;
+        if (now - lastPick >= 1100) {
+            double dt = (now - lastPick) / 1000.0;
+            lastPick = now;
+            std::vector<std::pair<DWORD, int>> c;
+            AcquireSRWLockExclusive(&lock); c.swap(counts); ReleaseSRWLockExclusive(&lock);
+            DWORD fg = 0; HWND fw = GetForegroundWindow(); if (fw) GetWindowThreadProcessId(fw, &fg);
+            if (fg && fg != GetCurrentProcessId()) target = fg;       // our own window in front: keep the last app
+            int n = 0; pick = 0;
+            for (auto& p : c) if (p.first == target) { n = p.second; pick = target; }
+            if (!pick)                                                 // the app in front is not rendering: busiest renderer
+                for (auto& p : c) {
+                    wchar_t nm[MAX_PATH];
+                    if (p.first == GetCurrentProcessId() || p.second <= n) continue;
+                    if (ExeName(p.first, nm, MAX_PATH) && !_wcsicmp(nm, L"dwm.exe")) continue;
+                    n = p.second; pick = p.first;
+                }
+            if (!pick && shown && now - lastFrameAt < 3000) pick = shown;   // a batch late: keep following the same app
+            (void)dt;
+        }
+        // FPS over the newest 1 s of frames; 1% low = average frame rate of the slowest 1% of frames in the newest 10 s
+        // (how CapFrameX / PresentMon-based tools report "1% low"). Counts every frame handed to the screen (Present),
+        // so with frame generation on it matches a game's "presented" number.
+        fps = low1 = -1;
+        const LONGLONG kSec = 10000000;
+        AcquireSRWLockExclusive(&lock);
+        if (framePid != pick) { framePid = pick; lastTs = 0; frames.clear(); }
+        LONGLONG newest = frames.empty() ? 0 : frames.back().first;
+        size_t drop = 0; while (drop < frames.size() && frames[drop].first <= newest - 10 * kSec) drop++;
+        if (drop) frames.erase(frames.begin(), frames.begin() + drop);
+        std::vector<float> ft; ft.reserve(frames.size());
+        int lastSec = 0; double lastSecMs = 0;
+        LONGLONG win = kSec / 1000 * std::clamp(fpsWindowMs, 250, 1000);
+        for (auto& fr : frames) { ft.push_back(fr.second); if (fr.first > newest - win) { lastSec++; lastSecMs += fr.second; } }
+        ReleaseSRWLockExclusive(&lock);
+        if (!pick || now - lastFrameAt > 3000) { ft.clear(); lowAt = 0; }    // not rendering any more
+        else if (lastSec >= 2 && lastSecMs > 0) fps = lastSec * 1000.0 / lastSecMs;
+        if (ft.size() >= 20 && lowAt && now - lowAt < 1000) { low1 = keepLow; ft.clear(); }   // 1% low: once a second
+        else if (ft.size() >= 20) lowAt = now;
+        if (pick && ft.size() >= 20) {
+            size_t k = std::max<size_t>(1, ft.size() / 100);
+            std::partial_sort(ft.begin(), ft.begin() + k, ft.end(), std::greater<float>());
+            double ms = 0; for (size_t i = 0; i < k; i++) ms += ft[i];
+            ms /= k;
+            if (ms > 0) low1 = 1000.0 / ms;
+        }
         if (pick != shown) {
             shown = pick;
             wchar_t nm[MAX_PATH] = L"";
@@ -797,6 +846,15 @@ static void WINAPI FpsEvent(PEVENT_RECORD e) {
     bool found = false;
     for (auto& c : g_fps.counts) if (c.first == h.ProcessId) { c.second++; found = true; break; }
     if (!found && g_fps.counts.size() < 512) g_fps.counts.push_back({ h.ProcessId, 1 });
+    if (h.ProcessId == g_fps.framePid) {                       // frame times of the app shown (timestamps in 100 ns units)
+        LONGLONG ts = h.TimeStamp.QuadPart;
+        if (g_fps.lastTs && ts > g_fps.lastTs && g_fps.frames.size() < 20000) {
+            float ms = (float)((ts - g_fps.lastTs) / 10000.0);
+            if (ms < 2000) g_fps.frames.push_back({ ts, ms });          // a pause (menu, alt-tab) longer than 2 s isn't a frame
+        }
+        g_fps.lastTs = ts;
+        g_fps.lastFrameAt = GetTickCount64();
+    }
     ReleaseSRWLockExclusive(&g_fps.lock);
 }
 static DWORD WINAPI FpsThread(LPVOID) { ProcessTrace(&g_fps.trace, 1, nullptr, nullptr); return 0; }
@@ -981,10 +1039,9 @@ static size_t g_histHead = 0;
 static const size_t kHistCap = 3600;
 static const HSample& HistAt(size_t i) { return g_hist[(g_histHead + i) % g_hist.size()]; }   // 0 = oldest
 
-static void Record() {
-    ULONGLONG now = GetTickCount64();
-    if (!g_hist.empty() && now - HistAt(g_hist.size() - 1).t < 950) return;
-    HSample s; s.t = now;
+static HSample g_now = { 0 };                     // the latest values (overlay numbers), refreshed by every tick
+static void Fill(HSample& s) {
+    s.t = GetTickCount64();
     for (auto& v : s.v) v = NAN;
     auto& L = g_live; auto& M = g_mon;
     if (L.fansOk) {
@@ -1021,12 +1078,18 @@ static void Record() {
         s.v[H_COMMITPCT] = (float)M.commitPct; s.v[H_COMMITGB] = (float)M.commitGB;
     }
     if (g_fps.on && g_fps.fps >= 0) s.v[H_FPS] = (float)g_fps.fps;
+    if (g_fps.on && g_fps.low1 >= 0) s.v[H_FPSLOW] = (float)g_fps.low1;
     for (int d = 0; d < kMaxDisk; d++) {
         if (M.dT[d] > -100) s.v[H_DISK + 4 * d] = (float)M.dT[d];
         if (M.dAct[d] >= 0) s.v[H_DISK + 4 * d + 1] = (float)M.dAct[d];
         if (M.dRd[d] >= 0) s.v[H_DISK + 4 * d + 2] = (float)M.dRd[d];
         if (M.dWr[d] >= 0) s.v[H_DISK + 4 * d + 3] = (float)M.dWr[d];
     }
+}
+static void Record() {
+    Fill(g_now);
+    if (!g_hist.empty() && g_now.t - HistAt(g_hist.size() - 1).t < 950) return;
+    const HSample& s = g_now;
     if (g_hist.size() < kHistCap) g_hist.push_back(s);
     else { g_hist[g_histHead] = s; g_histHead = (g_histHead + 1) % kHistCap; }
 }
@@ -1035,6 +1098,11 @@ static void InvalidateAll();
 static void OvRender(bool force = false);
 static void OvApply();
 static int MonFlags(unsigned long long& need);
+static int OvGroups();
+static bool OvNeeds(std::initializer_list<int> ids);
+static bool OvShown();
+static void OvKeepOnTop();
+static ULONGLONG g_lastFullTick = 0, g_ovDrawnAt = 0;
 static void VramTick();
 static void Tick() {
     g_tick++;
@@ -1066,8 +1134,42 @@ static void Tick() {
     VramTick();                                   // per-app VRAM: only while its window is open
     Record();
     InvalidateAll();
-    OvRender();
+    ULONGLONG now = GetTickCount64();
+    if (now - g_ovDrawnAt + 50 >= (ULONGLONG)g_s.ovIntervalMs) { OvRender(); g_ovDrawnAt = now; }   // overlay: at its own interval
+    OvKeepOnTop();
     UpdateTray();
+    g_lastFullTick = now;
+}
+// The overlay's own faster tick (between full ticks): reads only the sensor groups the overlay shows (plus the laptop
+// fans, one ACPI call), touches nothing else (no history, no pad sync, no window repaint).
+static void OvTick() {
+    {   // how often this tick really runs (it is low priority while only the overlay is open): one log line a minute
+        static ULONGLONG last = 0, from = 0, maxGap = 0; static int n = 0;
+        ULONGLONG t = GetTickCount64();
+        if (last && t - last < 10000) { maxGap = std::max(maxGap, t - last); n++; }
+        last = t; if (!from) from = t;
+        if (t - from >= 60000) {
+            if (n) Log(L"overlay: %d updates in %.0f s (set to %d ms): average %.0f ms apart, longest %llu ms", n, (t - from) / 1000.0,
+                       g_s.ovIntervalMs, (t - from) / (double)n, maxGap);
+            from = t; n = 0; maxGap = 0;
+        }
+    }
+    if (!OvShown() || GetTickCount64() - g_lastFullTick < (ULONGLONG)g_s.ovIntervalMs / 2) return;
+    unsigned long long need = 0;
+    int f = MonFlags(need), only = OvGroups();
+    if (OvNeeds({ H_GPUF, H_CPUF, H_SYSF, H_GPURPM, H_CPURPM, H_SYSRPM })) {
+        int cpu, gpu, sys;
+        if (g_atk.Rpm(0x00110013, cpu) && g_atk.Rpm(0x00110014, gpu) && g_atk.Rpm(0x00110031, sys)) {
+            auto& L = g_live; L.cpu = cpu; L.gpu = gpu; L.sys = sys;
+            L.cpuP = 100.0 * cpu / kCpuMaxRpm; L.gpuP = 100.0 * gpu / kGpuMaxRpm; L.sysP = 100.0 * sys / kSysMaxRpm;
+        }
+    }
+    DWORD t; if ((only & M_CPUT) && g_atk.Get(0x00120094, t)) g_live.cpuT = (int)(t & 0xFFFF);
+    g_mon.Sample(f & only, need, only);
+    if (f & only & M_FPS) g_fps.Read(g_s.ovIntervalMs);         // FPS averaged over the overlay's own interval
+    Fill(g_now);
+    OvRender(); g_ovDrawnAt = GetTickCount64();
+    OvKeepOnTop();
 }
 
 // ======================================================================= startup apps (scan, switch on / off, back up, restore)
@@ -2210,7 +2312,7 @@ enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTU
 enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL, A_GPUSW, A_GPUINFO };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
 enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH, B_VRAM };
-enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER };
+enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER, G_OVINTERVAL };
 enum { SL_OVOPAC, SL_OVBGOPAC, SL_OVW, SL_OVH };
 enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_STARTUP, MENU_VRAM, MENU_EXIT };
 static const UINT WM_APP_OVMENU = WM_APP + 3, WM_APP_RELAYOUT = WM_APP + 4;
@@ -2231,6 +2333,8 @@ static HWND g_ov = nullptr;                                            // overla
 static bool g_startup = false;
 
 static const int kIntervals[] = { 250, 500, 1000, 2000, 3000, 5000 };
+static const int kOvIntervals[] = { 250, 500, 1000, 2000, 5000 };
+static const wchar_t* kOvIntervalName[] = { L"0.25 s", L"0.5 s", L"1 s", L"2 s", L"5 s" };
 static const wchar_t* kIntervalName[] = { L"0.25 s", L"0.5 s", L"1 s", L"2 s", L"3 s", L"5 s" };
 static const wchar_t* kRangeShort[] = { L"1 min", L"5 min", L"15 min", L"30 min", L"1 hour" };
 static const int kRangeDiv[] = { 4, 5, 3, 3, 4 };
@@ -2860,6 +2964,12 @@ static int PaintOvSet(Graphics& g, Win& w, Fonts& F) {      // returns content h
     label(L"Sensors");
     Button(g, w, F, RectF(x0, y + Sf(26), Sf(90), Sf(24)), L"Clear all", B_OVNONE);
     y = Chips(g, w, F, RectF(xc, y, right - xc, 0), g_s.ovMask, A_OVCHIP) + Sf(16);
+    label(L"Update every");
+    { int os = -1; for (int i = 0; i < 5; i++) if (kOvIntervals[i] == g_s.ovIntervalMs) os = i;
+      REAL sw = Seg(g, w, F, xc, y, kOvIntervalName, 5, os, G_OVINTERVAL);
+      Txt(g, L"faster than the main sampling: reads only the overlay's sensors in between (GPU ones at most once a second)",
+          F.s, P->sub, xc + sw + Sf(10), y + Sf(6), right - (xc + sw + Sf(10))); }
+    y += Sf(40);
     label(L"Chart time range"); Seg(g, w, F, xc, y, kRangeShort, 5, g_s.ovRange, G_OVRANGE); y += Sf(40);
     label(L"Number layout"); Seg(g, w, F, xc, y, kOvLayoutName, 2, g_s.ovLayout, G_OVLAYOUT); y += Sf(40);
     label(L"Text size"); Seg(g, w, F, xc, y, kOvSizeName, 5, g_s.ovSize, G_OVSIZE); y += Sf(40);
@@ -3217,6 +3327,7 @@ static void VramTick() { if (Shown(WK_VRAM)) VramSample(); else if (g_vq) VramSt
 // Only while shown (or "record in the background" is on), because they have side effects:
 //   GPU (polling NVML can keep the dGPU awake), SSD temperature (a command to the drive), FPS (runs inside the game).
 // need = the ticked sensors that are displayed somewhere (or recorded).
+static int GroupsFor(unsigned long long need);
 static int MonFlags(unsigned long long& need) {
     need = 0;
     bool chart = Shown(WK_MAIN) || Shown(WK_ZHIST);
@@ -3225,6 +3336,19 @@ static int MonFlags(unsigned long long& need) {
     need &= ShownMask();
     int f = M_CPU | M_POW | M_TZ | M_CPUT | M_RAM | M_DISK;
     if (Shown(WK_MAIN)) f |= M_GPU;                                            // the GPU card
+    return f | GroupsFor(need);
+}
+// The groups the overlay's own fast tick reads: only what the overlay shows. GPU sensors (NVML, the driver) at most
+// once a second even when the overlay updates faster, so a fully loaded GeForce gets no extra driver calls.
+static ULONGLONG g_ovGpuAt = 0;
+static int OvGroups() {
+    int g = GroupsFor(g_s.ovMask & ShownMask());
+    if (g & M_GPU) { ULONGLONG now = GetTickCount64(); if (now - g_ovGpuAt < 1000) g &= ~M_GPU; else g_ovGpuAt = now; }
+    return g;
+}
+static bool OvNeeds(std::initializer_list<int> ids) { for (int i : ids) if ((g_s.ovMask >> i) & 1) return true; return false; }
+static int GroupsFor(unsigned long long need) {
+    int f = 0;
     auto any = [&](std::initializer_list<int> ids) { for (int i : ids) if ((need >> i) & 1) return true; return false; };
     if (any({ H_PCLK, H_ECLK, H_PUSE, H_EUSE, H_ALLUSE })) f |= M_CPU;
     if (any({ H_CPUW, H_COREW, H_IGPUW })) f |= M_POW;
@@ -3232,7 +3356,7 @@ static int MonFlags(unsigned long long& need) {
     if (any({ H_GPUT, H_GPUW, H_GPUCLK, H_GPUMEM, H_GPUUSE, H_VRAMPCT, H_VRAMGB, H_VRAMT })) f |= M_GPU;
     if (any({ H_CPUT })) f |= M_CPUT;
     if (any({ H_RAMPCT, H_RAMGB, H_COMMITPCT, H_COMMITGB })) f |= M_RAM;
-    if (any({ H_FPS })) f |= M_FPS;
+    if (any({ H_FPS, H_FPSLOW })) f |= M_FPS;
     for (int d = 0; d < kMaxDisk; d++) {
         if ((need >> (H_DISK + 4 * d)) & 1) f |= M_DISKT;
         if ((need >> (H_DISK + 4 * d + 1)) & 7) f |= M_DISK;
@@ -3318,7 +3442,7 @@ static std::vector<int> OvIds() { std::vector<int> v; for (int i = 0; i < H_COUN
 static SizeF OvNumbers(Graphics& g, Fonts& F, float k, REAL x0, REAL y0, bool draw, const ChartTheme& th) {
     std::vector<int> ids = OvIds();
     if (ids.empty()) return SizeF(0, 0);
-    const HSample* last = LastSample();
+    const HSample* last = g_now.t && GetTickCount64() - g_now.t < 10000 ? &g_now : LastSample();   // the latest tick, fast or full
     REAL rowH = 19 * k, dot = 8 * k;
     std::vector<std::wstring> vals;
     for (int i : ids) { wchar_t v[32]; FmtVal(v, last ? last->v[i] : NAN, kSeries[i].unit); vals.push_back(v); }
@@ -3428,7 +3552,14 @@ static void OvRender(bool force) {
         }
         POINT src = { 0, 0 }, dst = { x, y }; SIZE sz = { w, h };
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(g_s.ovOpacity * 255 / 100), AC_SRC_ALPHA };
-        UpdateLayeredWindow(g_ov, sdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+        // nothing changed on screen (same pixels, place, opacity): don't hand Windows' compositor a new frame
+        static std::vector<BYTE> prev; static POINT pDst = {}; static int pA = -1;
+        size_t nb = (size_t)w * h * 4;
+        bool same = !force && prev.size() == nb && pDst.x == x && pDst.y == y && pA == bf.SourceConstantAlpha && !memcmp(prev.data(), bits, nb);
+        if (!same) {
+            UpdateLayeredWindow(g_ov, sdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+            prev.assign((BYTE*)bits, (BYTE*)bits + nb); pDst = dst; pA = bf.SourceConstantAlpha;
+        }
         SelectObject(mdc, old); DeleteObject(dib);
     }
     DeleteDC(mdc); ReleaseDC(nullptr, sdc);
@@ -3470,6 +3601,61 @@ static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
+// Games in a borderless window often make their own windows "always on top" while they are in front (vodka.exe does,
+// with a full-screen backdrop too), which puts them above the overlay. When another program's window covers the
+// overlay, it is put back on top (no focus change). Checked each overlay update and right after any app comes to the
+// front; costs a walk of the window list (microseconds), nothing on the GPU.
+static void OvKeepOnTop() {
+    if (!OvShown()) return;
+    RECT o; GetWindowRect(g_ov, &o);
+    HWND cover = nullptr;
+    for (HWND h = GetTopWindow(nullptr); h && h != g_ov; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h)) continue;
+        LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+        if (ex & WS_EX_TRANSPARENT) continue;                   // click-through layers (other overlays, cursors) don't hide it
+        int cloaked = 0; DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+        if (cloaked) continue;
+        RECT r, i; GetWindowRect(h, &r);
+        DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+        if (pid != GetCurrentProcessId() && IntersectRect(&i, &r, &o)) { cover = h; break; }
+    }
+    if (!cover) return;
+    // only from a game: the app in front, filling (nearly) its screen, and not one of Windows' own shell / screenshot tools
+    HWND fg = GetForegroundWindow();
+    DWORD cpid = 0, fpid = 0; GetWindowThreadProcessId(cover, &cpid); if (fg) GetWindowThreadProcessId(fg, &fpid);
+    if (!fg || cpid != fpid) return;
+    RECT fr; GetWindowRect(fg, &fr);
+    MONITORINFO mi = { sizeof mi }; GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi);
+    LONG mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if ((fr.right - fr.left) * 100 < mw * 85 || (fr.bottom - fr.top) * 100 < mh * 85) return;
+    wchar_t cn[MAX_PATH] = L"";
+    FpsMeter::ExeName(cpid, cn, MAX_PATH);
+    for (auto s : { L"explorer.exe", L"SnippingTool.exe", L"ScreenClippingHost.exe", L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
+                    L"SearchHost.exe", L"TextInputHost.exe", L"LockApp.exe", L"dwm.exe", L"ShellHost.exe" })
+        if (!_wcsicmp(cn, s)) return;
+    SetWindowPos(g_ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    static DWORD lastPid = 0; DWORD pid = 0; GetWindowThreadProcessId(cover, &pid);
+    if (pid != lastPid) {                                       // log once per program
+        lastPid = pid; wchar_t nm[MAX_PATH] = L"?";
+        FpsMeter::ExeName(pid, nm, MAX_PATH);
+        Log(L"overlay: %s covered it (its window is always-on-top); put the overlay back on top", nm);
+    }
+}
+static void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (!OvShown()) return;
+    OvKeepOnTop();                                              // the game may claim the top a moment after it gets focus:
+    SetTimer(g_w[WK_MAIN].h, 3, 150, nullptr);                  // check again shortly after
+    SetTimer(g_w[WK_MAIN].h, 4, 1000, nullptr);
+}
+static void OvTimers() {           // the overlay's own refresh timer, and the foreground hook, only while it is shown
+    static HWINEVENTHOOK hook = nullptr;
+    HWND mw = g_w[WK_MAIN].h;
+    bool on = OvShown();
+    if (on && g_s.ovIntervalMs < g_s.intervalMs) SetTimer(mw, 2, g_s.ovIntervalMs, nullptr); else KillTimer(mw, 2);
+    if (on && !hook) hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0,
+                                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (!on && hook) { UnhookWinEvent(hook); hook = nullptr; }
+}
 static void OvApply() {            // create / show / hide / lock the overlay to match the settings
     if (g_s.ovOn && !g_ov) {
         EnsureGdip();
@@ -3490,6 +3676,7 @@ static void OvApply() {            // create / show / hide / lock the overlay to
             SetWindowPos(g_ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (IsWindowVisible(g_ov)) ShowWindow(g_ov, SW_HIDE);
     }
+    OvTimers();
     UpdateActivity();
 }
 
@@ -3593,7 +3780,8 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
         int grp = a / 100, i = a % 100;
         switch (grp) {
         case G_RANGE: g_s.chartRange = i; break;
-        case G_INTERVAL: g_s.intervalMs = kIntervals[i]; SetTimer(g_w[WK_MAIN].h, 1, g_s.intervalMs, nullptr); break;
+        case G_INTERVAL: g_s.intervalMs = kIntervals[i]; SetTimer(g_w[WK_MAIN].h, 1, g_s.intervalMs, nullptr); OvTimers(); break;
+        case G_OVINTERVAL: g_s.ovIntervalMs = kOvIntervals[i]; OvTimers(); break;
         case G_THEME: g_s.theme = i; ApplyTheme(); break;
         case G_OVMODE: g_s.ovMode = i; break;
         case G_OVRANGE: g_s.ovRange = i; break;
@@ -3678,7 +3866,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM l) {
     bool isMain = w.kind == WK_MAIN;
     if (isMain && m == WM_TASKBARCREATED && m) { AddTray(); return 0; }
     switch (m) {
-    case WM_TIMER: if (isMain) Tick(); return 0;
+    case WM_TIMER:
+        if (!isMain) return 0;
+        if (wp == 1) Tick();
+        else if (wp == 2) OvTick();
+        else if (wp == 3 || wp == 4) { KillTimer(h, wp); OvKeepOnTop(); }
+        return 0;
     case WM_TRAY:
         switch (LOWORD(l)) {
         case NIN_SELECT: case NIN_KEYSELECT: case WM_LBUTTONDBLCLK: ShowUi(); break;

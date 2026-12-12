@@ -42,6 +42,12 @@ This app watches the real fan speeds instead, the same values Armoury Crate show
 - **Overlay:** always-on-top readout over games. Numbers, a chart, or both; its own sensor list and time range;
   background on/off, colour and opacity; text colour, size and outline; overall opacity; 9 anchor positions or drag it
   anywhere; lock it in place to make it click-through.
+  - **Update every 0.25 s – 5 s**, independent of the main sampling. Between full samples it reads only the overlay's own
+    sensors (GPU ones at most once a second), adds nothing to the history and doesn't touch the pad sync; it hands
+    Windows a new frame only when its pixels actually changed.
+  - **Stays above borderless games** that make themselves always-on-top while in front (e.g. a game plus a full-screen
+    backdrop): when the app in front fills the screen and covers the overlay, the overlay is put back on top (checked on
+    each update and right after an app comes to the front; never above Windows' shell or screenshot tools).
 - **Light / dark / follow Windows** theme. Every window resizes and scrolls when smaller than its content.
 - **Starts with Windows** (optional) straight into the tray, through a shortcut in your Startup folder, so it shows up in
   Task Manager › Startup apps right away with its own icon, name and publisher (and can be disabled there).
@@ -196,6 +202,12 @@ NVML is never called while the dGPU is asleep (D3), so the app never wakes it.
 
 FPS needs either admin rights or membership of the Windows group **Performance Log Users** (to start an ETW
 session). It follows the app in front; if that app isn't drawing frames, the busiest one that is.
+
+- **FPS** comes from the time between the app's *Present* calls, using each event's own timestamp, averaged over the
+  newest 0.25–1 s of frames (the overlay's interval). Events are delivered every 200 ms (millisecond flush timer).
+- **1% low** = the average frame rate of the slowest 1% of frames in the newest 10 s, recomputed once a second.
+- Both count every frame handed to the screen. With frame generation on, that's the game's "presented" number
+  (e.g. 28 rendered, 56 shown → 56), and the 1% low is for shown frames too.
 
 ## Adapting to another laptop
 
