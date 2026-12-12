@@ -203,14 +203,17 @@ NVML is never called while the dGPU is asleep (D3), so the app never wakes it.
 FPS needs either admin rights or membership of the Windows group **Performance Log Users** (to start an ETW
 session). It follows the app in front; if that app isn't drawing frames, the busiest one that is.
 
-- **FPS** = rendered frames per second, averaged over the newest 0.25–1 s of frames (the overlay's interval), from
-  each event's own timestamp. Events are delivered every 200 ms (millisecond flush timer).
-  - Games that send NVIDIA's PC Latency markers (Reflex / DLSS Frame Generation; provider
-    `PCLStatsTraceLoggingProvider`) report the start of every rendered frame, so FPS and 1% low match the game's own
-    counter even with frame generation on. Other games: from the *Present* calls (frames handed to the screen).
-  - **FPS shown** (optional sensor) = every frame handed to the screen, generated ones included, e.g. the "(56)" in
-    "28 (56)".
-- **1% low** = the average frame rate of the slowest 1% of frames in the newest 10 s, recomputed once a second.
+- **FPS** from each frame event's own timestamp. Events are delivered every 200 ms (millisecond flush timer).
+  - **Frames shown** (default): every frame handed to the screen (*Present* calls), generated ones included, e.g. the
+    "(56)" in a game's "28 (56)".
+  - **Rendered frames**: games that send NVIDIA's PC Latency markers (Reflex / DLSS Frame Generation; provider
+    `PCLStatsTraceLoggingProvider`) report the start of every rendered frame, so this matches the game's own counter
+    with frame generation on (the "28"). Games without the markers count frames shown.
+  - **FPS shown** (optional sensor) always counts frames shown.
+- **1% low** = the average frame rate of the slowest 1% of frames in the newest 10 s.
+- **Overlay settings** set each separately: what FPS counts and what the 1% low counts (frames shown, the default, or
+  rendered frames), how often FPS updates (0.25–5 s; it's averaged over that time), how often the 1% low updates
+  (1–10 s), and how often all other sensors update.
 - Cost inside the game: one tiny event per frame (Present), plus ~14 markers per frame from NVIDIA's own
   latency-stats code in games that have it — microseconds per frame.
 

@@ -277,6 +277,8 @@ struct Settings {
     unsigned long long ovMask; int ovTextColor, ovBg, ovBgColor, ovBgOpacity, ovOpacity;
     int ovAnchor, ovX, ovY, ovW, ovH;                                 // anchor: 0 free (dragged), 1..9 = TL TC TR ML MC MR BL BC BR
     int ovIntervalMs;                                                 // overlay refresh, its own timer (only the overlay's sensors)
+    int fpsMode, lowMode;                                             // what FPS / 1% low count: 0 frames shown (incl. generated), 1 rendered
+    int fpsIntervalMs, lowIntervalMs;                                 // how often FPS / 1% low update (FPS is averaged over its interval)
 };
 static const wchar_t* kDefaultOvSeries = L"gpu_temp,cpu_temp,gpu_w,cpu_w,gpu_fan,cpu_fan,pad";
 static unsigned long long ParseMask(const wchar_t* s) {
@@ -375,6 +377,10 @@ static void LoadSettings(Settings& s) {
     s.ovX = U(L"overlay_x", kNoPos); s.ovY = U(L"overlay_y", kNoPos);
     s.ovW = std::clamp(U(L"overlay_w", 360), 160, 2400); s.ovH = std::clamp(U(L"overlay_h", 150), 60, 1600);
     s.ovIntervalMs = std::clamp(U(L"overlay_interval_ms", 1000), 250, 5000);
+    s.fpsMode = std::clamp(U(L"fps_count", 0), 0, 1);
+    s.lowMode = std::clamp(U(L"fps_low_count", 0), 0, 1);
+    s.fpsIntervalMs = std::clamp(U(L"fps_interval_ms", s.ovIntervalMs), 250, 5000);
+    s.lowIntervalMs = std::clamp(U(L"fps_low_interval_ms", 1000), 1000, 10000);
 }
 static void WriteInt(const wchar_t* k, int v, const wchar_t* sec = L"sync") { wchar_t b[16]; swprintf(b, 16, L"%d", v); WritePrivateProfileStringW(sec, k, b, g_ini); }
 static void SaveSettings(const Settings& s) {
@@ -394,6 +400,8 @@ static void SaveSettings(const Settings& s) {
     WriteInt(L"overlay_anchor", s.ovAnchor, u);
     WriteInt(L"overlay_x", s.ovX, u); WriteInt(L"overlay_y", s.ovY, u); WriteInt(L"overlay_w", s.ovW, u); WriteInt(L"overlay_h", s.ovH, u);
     WriteInt(L"overlay_interval_ms", s.ovIntervalMs, u);
+    WriteInt(L"fps_count", s.fpsMode, u); WriteInt(L"fps_low_count", s.lowMode, u);
+    WriteInt(L"fps_interval_ms", s.fpsIntervalMs, u); WriteInt(L"fps_low_interval_ms", s.lowIntervalMs, u);
 }
 static FILETIME IniTime() { WIN32_FILE_ATTRIBUTE_DATA fa = {}; GetFileAttributesExW(g_ini, GetFileExInfoStandard, &fa); return fa.ftLastWriteTime; }
 
@@ -803,12 +811,13 @@ struct FpsMeter {
     // Windows delivers these events in batches about once a second (measured), so which app to follow is decided over
     // at least 1.1 s of events, and the numbers come from the frames' own timestamps (100 ns units: the real-time
     // consumer converts them to system time), relative to the newest frame, not to "now".
-    ULONGLONG lastPick = 0, lowAt = 0;
-    // fpsWindowMs: FPS is averaged over this much of the newest frames (the overlay's interval, 0.25-1 s);
-    // the 1% low is recomputed at most once a second (over the newest 10 s).
-    void Read(int fpsWindowMs = 1000) {
+    ULONGLONG lastPick = 0;
+    bool hasRendered = false;                                    // the game sends NVIDIA's markers (rendered frames known)
+    // fpsWindowMs: FPS is averaged over this much of the newest frames (its update interval).
+    // fpsMode / lowMode: 0 = frames shown (incl. generated), 1 = rendered frames (shown frames if the game has no markers).
+    // wantLow: recompute the 1% low (over the newest 10 s) this time; otherwise it keeps its last value.
+    void Read(int fpsWindowMs, int fpsMode, int lowMode, bool wantLow) {
         if (!on) return;
-        double keepLow = low1;
         ULONGLONG now = GetTickCount64();
         DWORD pick = shown;
         if (now - lastPick >= 1100) {
@@ -830,28 +839,28 @@ struct FpsMeter {
             if (!pick && shown && now - pres.lastAt < 3000) pick = shown;   // a batch late: keep following the same app
             (void)dt;
         }
-        // FPS over the newest 0.25-1 s of frames; 1% low = average frame rate of the slowest 1% of frames in the newest
-        // 10 s (how CapFrameX / PresentMon-based tools report "1% low"). From rendered frames when the game sends
-        // NVIDIA's markers (matches the game's own counter), otherwise from frames handed to the screen.
-        fps = low1 = shownFps = -1;
-        LONGLONG win = 10000LL * std::clamp(fpsWindowMs, 250, 1000);
+        // FPS over the newest fpsWindowMs of frames; 1% low = average frame rate of the slowest 1% of frames in the newest
+        // 10 s (how CapFrameX / PresentMon-based tools report "1% low").
+        LONGLONG win = 10000LL * std::clamp(fpsWindowMs, 250, 5000);
         std::vector<float> ftP, ftR;
         AcquireSRWLockExclusive(&lock);
         if (framePid != pick) { framePid = pick; pres.Clear(); rend.Clear(); }
         double fP = pres.Calc(win, ftP), fR = rend.Calc(win, ftR);
         ReleaseSRWLockExclusive(&lock);
-        bool useR = fR > 0;
-        shownFps = fP; fps = useR ? fR : fP;
-        std::vector<float>& ft = useR ? ftR : ftP;
-        if (!pick || fps < 0) { ft.clear(); lowAt = 0; }
-        if (ft.size() >= 20 && lowAt && now - lowAt < 1000) { low1 = keepLow; ft.clear(); }   // 1% low: once a second
-        else if (ft.size() >= 20) lowAt = now;
-        if (pick && ft.size() >= 20) {
-            size_t k = std::max<size_t>(1, ft.size() / 100);
-            std::partial_sort(ft.begin(), ft.begin() + k, ft.end(), std::greater<float>());
-            double ms = 0; for (size_t i = 0; i < k; i++) ms += ft[i];
-            ms /= k;
-            if (ms > 0) low1 = 1000.0 / ms;
+        hasRendered = fR > 0;
+        shownFps = fP;
+        fps = fpsMode == 1 && hasRendered ? fR : fP;
+        if (!wantLow) { if (fP < 0) low1 = -1; }
+        else {
+            std::vector<float>& ft = lowMode == 1 && hasRendered ? ftR : ftP;
+            low1 = -1;
+            if (pick && fP >= 0 && ft.size() >= 20) {
+                size_t k = std::max<size_t>(1, ft.size() / 100);
+                std::partial_sort(ft.begin(), ft.begin() + k, ft.end(), std::greater<float>());
+                double ms = 0; for (size_t i = 0; i < k; i++) ms += ft[i];
+                ms /= k;
+                if (ms > 0) low1 = 1000.0 / ms;
+            }
         }
         if (pick != shown) {
             shown = pick;
@@ -1120,12 +1129,24 @@ static void Record() {
     else { g_hist[g_histHead] = s; g_histHead = (g_histHead + 1) % kHistCap; }
 }
 
+// FPS and 1% low each update on their own interval (Overlay settings); between updates they keep their last value.
+static ULONGLONG g_fpsAt = 0, g_lowAt = 0;
+static void FpsUpdate() {
+    ULONGLONG now = GetTickCount64();
+    bool fpsDue = now - g_fpsAt + 40 >= (ULONGLONG)g_s.fpsIntervalMs, lowDue = now - g_lowAt + 40 >= (ULONGLONG)g_s.lowIntervalMs;
+    if (!fpsDue && !lowDue) return;
+    double keepFps = g_fps.fps, keepShown = g_fps.shownFps;
+    g_fps.Read(g_s.fpsIntervalMs, g_s.fpsMode, g_s.lowMode, lowDue);
+    if (fpsDue) g_fpsAt = now; else { g_fps.fps = keepFps; g_fps.shownFps = keepShown; }
+    if (lowDue) g_lowAt = now;
+}
 static void InvalidateAll();
 static void OvRender(bool force = false);
 static void OvApply();
 static int MonFlags(unsigned long long& need);
 static int OvGroups();
 static bool OvNeeds(std::initializer_list<int> ids);
+static int OvFastestMs();
 static bool OvShown();
 static void OvKeepOnTop();
 static ULONGLONG g_lastFullTick = 0, g_ovDrawnAt = 0;
@@ -1156,12 +1177,12 @@ static void Tick() {
     int f = MonFlags(need);                       // which sensor groups anything shows right now
     DWORD t; g_live.cpuT = (f & M_CPUT) && g_atk.Get(0x00120094, t) ? (int)(t & 0xFFFF) : -1;
     g_mon.Sample(f, need);
-    if (f & M_FPS) { g_fps.Start(); g_fps.Read(); } else g_fps.Stop();
+    if (f & M_FPS) { g_fps.Start(); FpsUpdate(); } else g_fps.Stop();
     VramTick();                                   // per-app VRAM: only while its window is open
     Record();
     InvalidateAll();
     ULONGLONG now = GetTickCount64();
-    if (now - g_ovDrawnAt + 50 >= (ULONGLONG)g_s.ovIntervalMs) { OvRender(); g_ovDrawnAt = now; }   // overlay: at its own interval
+    if (now - g_ovDrawnAt + 50 >= (ULONGLONG)OvFastestMs()) { OvRender(); g_ovDrawnAt = now; }   // overlay: at its own interval
     OvKeepOnTop();
     UpdateTray();
     g_lastFullTick = now;
@@ -1176,23 +1197,30 @@ static void OvTick() {
         last = t; if (!from) from = t;
         if (t - from >= 60000) {
             if (n) Log(L"overlay: %d updates in %.0f s (set to %d ms): average %.0f ms apart, longest %llu ms", n, (t - from) / 1000.0,
-                       g_s.ovIntervalMs, (t - from) / (double)n, maxGap);
+                       OvFastestMs(), (t - from) / (double)n, maxGap);
             from = t; n = 0; maxGap = 0;
         }
     }
-    if (!OvShown() || GetTickCount64() - g_lastFullTick < (ULONGLONG)g_s.ovIntervalMs / 2) return;
+    if (!OvShown()) return;
+    ULONGLONG now = GetTickCount64();
     unsigned long long need = 0;
-    int f = MonFlags(need), only = OvGroups();
-    if (OvNeeds({ H_GPUF, H_CPUF, H_SYSF, H_GPURPM, H_CPURPM, H_SYSRPM })) {
-        int cpu, gpu, sys;
-        if (g_atk.Rpm(0x00110013, cpu) && g_atk.Rpm(0x00110014, gpu) && g_atk.Rpm(0x00110031, sys)) {
-            auto& L = g_live; L.cpu = cpu; L.gpu = gpu; L.sys = sys;
-            L.cpuP = 100.0 * cpu / kCpuMaxRpm; L.gpuP = 100.0 * gpu / kGpuMaxRpm; L.sysP = 100.0 * sys / kSysMaxRpm;
+    int f = MonFlags(need);
+    // the other sensors: on their own interval (and not right after a full tick, which just read them)
+    static ULONGLONG othersAt = 0;
+    if (now - g_lastFullTick >= (ULONGLONG)g_s.ovIntervalMs / 2 && now - othersAt + 40 >= (ULONGLONG)g_s.ovIntervalMs) {
+        othersAt = now;
+        int only = OvGroups() & ~M_FPS;
+        if (OvNeeds({ H_GPUF, H_CPUF, H_SYSF, H_GPURPM, H_CPURPM, H_SYSRPM })) {
+            int cpu, gpu, sys;
+            if (g_atk.Rpm(0x00110013, cpu) && g_atk.Rpm(0x00110014, gpu) && g_atk.Rpm(0x00110031, sys)) {
+                auto& L = g_live; L.cpu = cpu; L.gpu = gpu; L.sys = sys;
+                L.cpuP = 100.0 * cpu / kCpuMaxRpm; L.gpuP = 100.0 * gpu / kGpuMaxRpm; L.sysP = 100.0 * sys / kSysMaxRpm;
+            }
         }
+        DWORD t; if ((only & M_CPUT) && g_atk.Get(0x00120094, t)) g_live.cpuT = (int)(t & 0xFFFF);
+        if (only) g_mon.Sample(f & only, need, only);
     }
-    DWORD t; if ((only & M_CPUT) && g_atk.Get(0x00120094, t)) g_live.cpuT = (int)(t & 0xFFFF);
-    g_mon.Sample(f & only, need, only);
-    if (f & only & M_FPS) g_fps.Read(g_s.ovIntervalMs);         // FPS averaged over the overlay's own interval
+    if (f & M_FPS) FpsUpdate();                                 // FPS and 1% low: each on its own interval
     Fill(g_now);
     OvRender(); g_ovDrawnAt = GetTickCount64();
     OvKeepOnTop();
@@ -2338,7 +2366,7 @@ enum WinKind { WK_MAIN, WK_ZGPU, WK_ZCPU, WK_ZSYS, WK_ZHIST, WK_OVSET, WK_STARTU
 enum Act { A_NONE, A_TOGGLE, A_BUTTON, A_SEG, A_CHIP, A_OVCHIP, A_SLIDER, A_EXPAND, A_SWATCH, A_ANCHOR, A_ROW, A_STOGGLE, A_KILL, A_GPUSW, A_GPUINFO };
 enum { T_OVERLAY, T_OVLOCK, T_STARTUP, T_PAUSE, T_RECORD, T_OVBG, T_OVOUTLINE, T_HIDEMS };
 enum { B_OVSET, B_RESET, B_HIDE, B_TXTCUSTOM, B_BGCUSTOM, B_CLOSE, B_CHARTNONE, B_OVNONE, B_TAKEBACK, B_PICK, B_STARTUP, B_SREFRESH, B_VRAM };
-enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER, G_OVINTERVAL };
+enum { G_RANGE, G_INTERVAL, G_THEME, G_OVMODE, G_OVRANGE, G_OVLAYOUT, G_OVSIZE, G_SFILTER, G_OVINTERVAL, G_FPSMODE, G_FPSINT, G_LOWMODE, G_LOWINT };
 enum { SL_OVOPAC, SL_OVBGOPAC, SL_OVW, SL_OVH };
 enum { MENU_OPEN = 1, MENU_PAUSE, MENU_TAKEBACK, MENU_OVERLAY, MENU_OVLOCK, MENU_OVSET, MENU_STARTUP, MENU_VRAM, MENU_EXIT };
 static const UINT WM_APP_OVMENU = WM_APP + 3, WM_APP_RELAYOUT = WM_APP + 4;
@@ -2361,6 +2389,9 @@ static bool g_startup = false;
 static const int kIntervals[] = { 250, 500, 1000, 2000, 3000, 5000 };
 static const int kOvIntervals[] = { 250, 500, 1000, 2000, 5000 };
 static const wchar_t* kOvIntervalName[] = { L"0.25 s", L"0.5 s", L"1 s", L"2 s", L"5 s" };
+static const int kLowIntervals[] = { 1000, 2000, 5000, 10000 };
+static const wchar_t* kLowIntervalName[] = { L"1 s", L"2 s", L"5 s", L"10 s" };
+static const wchar_t* kFpsModeName[] = { L"Frames shown (incl. generated)", L"Rendered frames" };
 static const wchar_t* kIntervalName[] = { L"0.25 s", L"0.5 s", L"1 s", L"2 s", L"3 s", L"5 s" };
 static const wchar_t* kRangeShort[] = { L"1 min", L"5 min", L"15 min", L"30 min", L"1 hour" };
 static const int kRangeDiv[] = { 4, 5, 3, 3, 4 };
@@ -2990,12 +3021,24 @@ static int PaintOvSet(Graphics& g, Win& w, Fonts& F) {      // returns content h
     label(L"Sensors");
     Button(g, w, F, RectF(x0, y + Sf(26), Sf(90), Sf(24)), L"Clear all", B_OVNONE);
     y = Chips(g, w, F, RectF(xc, y, right - xc, 0), g_s.ovMask, A_OVCHIP) + Sf(16);
-    label(L"Update every");
-    { int os = -1; for (int i = 0; i < 5; i++) if (kOvIntervals[i] == g_s.ovIntervalMs) os = i;
-      REAL sw = Seg(g, w, F, xc, y, kOvIntervalName, 5, os, G_OVINTERVAL);
-      Txt(g, L"faster than the main sampling: reads only the overlay's sensors in between (GPU ones at most once a second)",
+    auto pickIdx = [](const int* v, int n, int cur) { for (int i = 0; i < n; i++) if (v[i] == cur) return i; return -1; };
+    label(L"Sensors update every");
+    { REAL sw = Seg(g, w, F, xc, y, kOvIntervalName, 5, pickIdx(kOvIntervals, 5, g_s.ovIntervalMs), G_OVINTERVAL);
+      Txt(g, L"all but FPS; between full samples only the overlay's sensors are read (GPU ones at most once a second)",
           F.s, P->sub, xc + sw + Sf(10), y + Sf(6), right - (xc + sw + Sf(10))); }
     y += Sf(40);
+    label(L"FPS counts"); Seg(g, w, F, xc, y, kFpsModeName, 2, g_s.fpsMode, G_FPSMODE); y += Sf(40);
+    label(L"FPS updates every"); Seg(g, w, F, xc, y, kOvIntervalName, 5, pickIdx(kOvIntervals, 5, g_s.fpsIntervalMs), G_FPSINT); y += Sf(40);
+    label(L"1% low counts"); Seg(g, w, F, xc, y, kFpsModeName, 2, g_s.lowMode, G_LOWMODE); y += Sf(40);
+    label(L"1% low updates every");
+    { REAL sw = Seg(g, w, F, xc, y, kLowIntervalName, 4, pickIdx(kLowIntervals, 4, g_s.lowIntervalMs), G_LOWINT);
+      Txt(g, L"over the last 10 s of frames", F.s, P->sub, xc + sw + Sf(10), y + Sf(6), right - (xc + sw + Sf(10))); }
+    y += Sf(34);
+    Txt(g, (std::wstring(L"Rendered frames come from games that send NVIDIA's latency markers (Reflex / DLSS Frame Generation); "
+                         L"others always count frames shown. FPS is averaged over its update interval.") +
+            (g_fps.on && g_fps.shown ? (g_fps.hasRendered ? L"  Now: this game sends them." : L"  Now: this game doesn't send them.") : L"")).c_str(),
+        F.s, P->sub, xc, y, right - xc);
+    y += Sf(44);
     label(L"Chart time range"); Seg(g, w, F, xc, y, kRangeShort, 5, g_s.ovRange, G_OVRANGE); y += Sf(40);
     label(L"Number layout"); Seg(g, w, F, xc, y, kOvLayoutName, 2, g_s.ovLayout, G_OVLAYOUT); y += Sf(40);
     label(L"Text size"); Seg(g, w, F, xc, y, kOvSizeName, 5, g_s.ovSize, G_OVSIZE); y += Sf(40);
@@ -3373,6 +3416,12 @@ static int OvGroups() {
     return g;
 }
 static bool OvNeeds(std::initializer_list<int> ids) { for (int i : ids) if ((g_s.ovMask >> i) & 1) return true; return false; }
+static int OvFastestMs() {         // the overlay redraws as often as its quickest item (other sensors / FPS / 1% low)
+    int ms = g_s.ovIntervalMs;
+    if (OvNeeds({ H_FPS, H_FPSSHOWN })) ms = std::min(ms, g_s.fpsIntervalMs);
+    if (OvNeeds({ H_FPSLOW })) ms = std::min(ms, g_s.lowIntervalMs);
+    return ms;
+}
 static int GroupsFor(unsigned long long need) {
     int f = 0;
     auto any = [&](std::initializer_list<int> ids) { for (int i : ids) if ((need >> i) & 1) return true; return false; };
@@ -3677,7 +3726,8 @@ static void OvTimers() {           // the overlay's own refresh timer, and the f
     static HWINEVENTHOOK hook = nullptr;
     HWND mw = g_w[WK_MAIN].h;
     bool on = OvShown();
-    if (on && g_s.ovIntervalMs < g_s.intervalMs) SetTimer(mw, 2, g_s.ovIntervalMs, nullptr); else KillTimer(mw, 2);
+    int fastest = OvFastestMs();
+    if (on && fastest < g_s.intervalMs) SetTimer(mw, 2, fastest, nullptr); else KillTimer(mw, 2);
     if (on && !hook) hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0,
                                             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     if (!on && hook) { UnhookWinEvent(hook); hook = nullptr; }
@@ -3808,6 +3858,10 @@ static void DoHot(Win& w, const Hot& ht, int mx) {
         case G_RANGE: g_s.chartRange = i; break;
         case G_INTERVAL: g_s.intervalMs = kIntervals[i]; SetTimer(g_w[WK_MAIN].h, 1, g_s.intervalMs, nullptr); OvTimers(); break;
         case G_OVINTERVAL: g_s.ovIntervalMs = kOvIntervals[i]; OvTimers(); break;
+        case G_FPSMODE: g_s.fpsMode = i; g_fpsAt = 0; break;
+        case G_FPSINT: g_s.fpsIntervalMs = kOvIntervals[i]; g_fpsAt = 0; OvTimers(); break;
+        case G_LOWMODE: g_s.lowMode = i; g_lowAt = 0; break;
+        case G_LOWINT: g_s.lowIntervalMs = kLowIntervals[i]; g_lowAt = 0; OvTimers(); break;
         case G_THEME: g_s.theme = i; ApplyTheme(); break;
         case G_OVMODE: g_s.ovMode = i; break;
         case G_OVRANGE: g_s.ovRange = i; break;
